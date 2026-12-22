@@ -296,10 +296,17 @@ export class MirrorService {
       const files = {};
       const matchers = this._ignores(mirror);
       let count = 0;
-      const queue = [{ abs: session.rootReal, rel: "." }];
+      let queue = [{ abs: session.rootReal, rel: "." }];
+      let queueHead = 0;
       const pendingFiles = [];
-      while (queue.length) {
-        const directory = queue.shift();
+      while (queueHead < queue.length) {
+        const directory = queue[queueHead];
+        queueHead += 1;
+        queue[queueHead - 1] = null;
+        if (queueHead > 2048 && queueHead * 2 >= queue.length) {
+          queue = queue.slice(queueHead);
+          queueHead = 0;
+        }
         const listing = await session.api.readdir(directory.abs);
         for (const item of listing) {
           const name = item.filename;
@@ -356,10 +363,17 @@ export class MirrorService {
     const matchers = this._ignores(mirror);
     let count = 0;
     const mirrorRoot = await safeMirrorDirectory(mirror.localPath, ".");
-    const queue = [{ abs: mirrorRoot, rel: "." }];
+    let queue = [{ abs: mirrorRoot, rel: "." }];
+    let queueHead = 0;
     const pendingFiles = [];
-    while (queue.length) {
-      const directory = queue.shift();
+    while (queueHead < queue.length) {
+      const directory = queue[queueHead];
+      queueHead += 1;
+      queue[queueHead - 1] = null;
+      if (queueHead > 2048 && queueHead * 2 >= queue.length) {
+        queue = queue.slice(queueHead);
+        queueHead = 0;
+      }
       let listing;
       try {
         listing = await fs.readdir(directory.abs, { withFileTypes: true });

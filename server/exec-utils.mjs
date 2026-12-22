@@ -123,6 +123,7 @@ export class TailBuffer {
   constructor(maxBytes) {
     this.maxBytes = Math.max(1, Number(maxBytes) || 1);
     this.chunks = [];
+    this.chunkHead = 0;
     this.bytes = 0;
     this.totalBytes = 0;
     this.truncated = false;
@@ -134,28 +135,34 @@ export class TailBuffer {
     this.totalBytes += data.length;
     if (data.length >= this.maxBytes) {
       this.chunks = [Buffer.from(data.subarray(data.length - this.maxBytes))];
+      this.chunkHead = 0;
       this.bytes = this.maxBytes;
       this.truncated = this.truncated || this.totalBytes > this.maxBytes;
       return;
     }
     this.chunks.push(Buffer.from(data));
     this.bytes += data.length;
-    while (this.bytes > this.maxBytes && this.chunks.length) {
+    while (this.bytes > this.maxBytes && this.chunkHead < this.chunks.length) {
       const excess = this.bytes - this.maxBytes;
-      const first = this.chunks[0];
+      const first = this.chunks[this.chunkHead];
       if (first.length <= excess) {
-        this.chunks.shift();
+        this.chunks[this.chunkHead] = null;
+        this.chunkHead += 1;
         this.bytes -= first.length;
       } else {
-        this.chunks[0] = first.subarray(excess);
+        this.chunks[this.chunkHead] = first.subarray(excess);
         this.bytes -= excess;
       }
       this.truncated = true;
     }
+    if (this.chunkHead > 2048 && this.chunkHead * 2 >= this.chunks.length) {
+      this.chunks = this.chunks.slice(this.chunkHead);
+      this.chunkHead = 0;
+    }
   }
 
   toBuffer() {
-    return Buffer.concat(this.chunks, this.bytes);
+    return Buffer.concat(this.chunks.slice(this.chunkHead), this.bytes);
   }
 
   toString() {

@@ -9,6 +9,7 @@
     "node": ">=22"
   },
   "scripts": {
-    "start": "node server/main.mjs"
+    "start": "node server/main.mjs",
+    "check": "node scripts/check.mjs"
   }
 }

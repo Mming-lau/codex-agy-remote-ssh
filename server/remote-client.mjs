@@ -36,6 +36,7 @@ import { openOpenSshBackend } from "./openssh-backend.mjs";
 import { detectTextFormat } from "./text-format.mjs";
 import { FairRefreshScheduler } from "./refresh-scheduler.mjs";
 import { ChangeTracker } from "./change-detector.mjs";
+import { runChangeHashJobs } from "./change-hash.mjs";
 import { boundedConcurrency, runBounded } from "./bounded-concurrency.mjs";
 import { atomicReplaceRemoteFile } from "./remote-write.mjs";
 import { copyRemotePath } from "./path-copy.mjs";
@@ -113,6 +114,7 @@ const INTERACTIVE_AUTH_TIMEOUT_MS = 13 * 60 * 1000;
 const MAX_SFTP_ACTIVE_REQUESTS = 32;
 const MAX_SFTP_PENDING_REQUESTS = 64;
 const CHANGE_HASH_CHUNK_BYTES = 64 * 1024;
+const CHANGE_HASH_CONCURRENCY = 4;
 const DEFAULT_SEARCH_CONCURRENCY = 4;
 const HARD_MAX_SEARCH_CONCURRENCY = 8;
 
@@ -4455,10 +4457,19 @@ export class RemoteManager {
     terminal.nextSeq += 1;
     terminal.chunks.push({ seq, epoch: terminal.streamEpoch || 0, data: Buffer.from(data) });
     terminal.bufferedBytes += data.length;
-    while (terminal.bufferedBytes > this.terminalBufferBytes && terminal.chunks.length) {
-      const dropped = terminal.chunks.shift();
+    while (
+      terminal.bufferedBytes > this.terminalBufferBytes &&
+      terminal.chunkHead < terminal.chunks.length
+    ) {
+      const dropped = terminal.chunks[terminal.chunkHead];
+      terminal.chunks[terminal.chunkHead] = null;
+      terminal.chunkHead += 1;
       terminal.bufferedBytes -= dropped.data.length;
       terminal.droppedThrough = dropped.seq;
+    }
+    if (terminal.chunkHead > 2048 && terminal.chunkHead * 2 >= terminal.chunks.length) {
+      terminal.chunks = terminal.chunks.slice(terminal.chunkHead);
+      terminal.chunkHead = 0;
     }
   }
 
@@ -4719,6 +4730,7 @@ export class RemoteManager {
       session: null,
       stream: null,
       chunks: [],
+      chunkHead: 0,
       bufferedBytes: 0,
       nextSeq: 1,
       droppedThrough: 0,
@@ -4768,7 +4780,8 @@ export class RemoteManager {
     let selectedBytes = 0;
     let nextSeq = cursor;
     let hasMore = false;
-    for (const item of terminal.chunks) {
+    for (let index = terminal.chunkHead; index < terminal.chunks.length; index += 1) {
+      const item = terminal.chunks[index];
       if (item.seq <= cursor) continue;
       if (selectedBytes >= limit || selectedBytes + item.data.length > limit && selected.length) {
         hasMore = true;
@@ -4952,9 +4965,6 @@ export class RemoteManager {
     const directoryPaths = cleanPaths(directories);
     const filePaths = cleanPaths(files);
     const checkedAtMs = this.now();
-    const budget = { remaining: this.changeContentBytes };
-    let hashBudgetExceeded = false;
-    const hashBuffer = Buffer.allocUnsafe(CHANGE_HASH_CHUNK_BYTES);
     const metrics = {
       sftpRequests: 0,
       hashFiles: 0,
@@ -4982,47 +4992,50 @@ export class RemoteManager {
         },
       });
       const hashCache = new Map();
-      const hashRegularFile = async (absolutePath, size) => {
-        if (hashCache.has(absolutePath)) {
-          metrics.cachedHashFiles += 1;
-          return hashCache.get(absolutePath);
+      const hashState = {
+        remainingBytes: this.changeContentBytes,
+        exhausted: false,
+      };
+      const executeHashes = async (plans) => {
+        const jobs = [];
+        const queued = new Set();
+        for (const plan of plans) {
+          if (!plan.needsHash) continue;
+          if (hashCache.has(plan.absolutePath)) {
+            metrics.cachedHashFiles += 1;
+            continue;
+          }
+          if (queued.has(plan.absolutePath)) continue;
+          queued.add(plan.absolutePath);
+          jobs.push({
+            key: plan.absolutePath,
+            size: Number(plan.size) || 0,
+          });
         }
-        const task = (async () => {
-          if (size > MAX_FILE_BYTES) {
-            metrics.hashSkippedFiles += 1;
-            return { revision: null, hashSkipped: true, bytesRead: 0 };
-          }
-          if (budget.remaining <= 0) {
-            hashBudgetExceeded = true;
-            metrics.hashSkippedFiles += 1;
-            return { revision: null, hashSkipped: true, bytesRead: 0 };
-          }
-          metrics.hashFiles += 1;
-          const result = await hashRemoteFileChunks({
+        if (!jobs.length) return;
+        const { results, stats } = await runChangeHashJobs(jobs, hashState, {
+          maxFileBytes: MAX_FILE_BYTES,
+          concurrency: CHANGE_HASH_CONCURRENCY,
+          signal,
+          hashFile: ({ absolutePath, maxBytes, signal: hashSignal }) => hashRemoteFileChunks({
             api: countedApi,
             absolutePath,
-            maxBytes: Math.min(MAX_FILE_BYTES, budget.remaining),
-            signal,
-            buffer: hashBuffer,
-          });
-          budget.remaining -= result.bytesRead;
-          metrics.hashBytes += result.bytesRead;
-          if (result.limitReached) {
-            hashBudgetExceeded = true;
-            metrics.hashSkippedFiles += 1;
-          }
-          return {
-            revision: result.revision,
-            hashSkipped: result.limitReached,
-            bytesRead: result.bytesRead,
-          };
-        })();
-        hashCache.set(absolutePath, task);
-        return task;
+            maxBytes,
+            signal: hashSignal,
+            buffer: Buffer.allocUnsafe(CHANGE_HASH_CHUNK_BYTES),
+          }),
+        });
+        metrics.hashFiles += stats.hashFiles;
+        metrics.hashBytes += stats.hashBytes;
+        metrics.hashSkippedFiles += stats.hashSkippedFiles;
+        for (const [absolutePath, result] of results) {
+          hashCache.set(absolutePath, result);
+        }
       };
 
       const fileObservations = new Map();
       const fileResults = [];
+      const explicitPlans = [];
       for (const filePath of filePaths) {
         throwIfAborted(signal);
         let target = null;
@@ -5044,12 +5057,59 @@ export class RemoteManager {
           const decision = tracker.decide(cache, target.opPath, metadata, {
             requireBaseline: type === "file",
           });
+          explicitPlans.push({
+            filePath,
+            target,
+            type,
+            size,
+            metadata,
+            decision,
+            absolutePath: target.opPath,
+            needsHash: type === "file" && decision.needsHash,
+          });
+        } catch (error) {
+          if (isConnectionFailure(error)) throw error;
+          const mapped = mapSftpError(error, filePath);
+          if (mapped.code === "NOT_FOUND") {
+            const missing = tracker.observeMissing(cache, target?.opPath || filePath);
+            if (missing.changed) {
+              changed = true;
+              metrics.changedFiles += 1;
+            }
+            fileResults.push({
+              path: target?.rel || filePath,
+              exists: false,
+              type: null,
+              revision: null,
+              changed: missing.changed,
+            });
+            continue;
+          }
+          throw mapped;
+        }
+      }
+      await executeHashes(explicitPlans);
+      for (const plan of explicitPlans) {
+        throwIfAborted(signal);
+        try {
+          const {
+            filePath,
+            target,
+            type,
+            size,
+            metadata,
+            decision,
+            absolutePath,
+            needsHash,
+          } = plan;
           let hashed = null;
-          if (type === "file" && decision.needsHash) {
-            hashed = await hashRegularFile(target.opPath, size);
+          if (needsHash) {
+            const outcome = hashCache.get(absolutePath);
+            if (outcome?.error) throw outcome.error;
+            hashed = outcome;
           }
           const accepted = tracker.accept(cache, decision, hashed, metadata);
-          fileObservations.set(target.opPath, accepted);
+          fileObservations.set(absolutePath, accepted);
           if (accepted.changed) {
             changed = true;
             metrics.changedFiles += 1;
@@ -5071,15 +5131,15 @@ export class RemoteManager {
           });
         } catch (error) {
           if (isConnectionFailure(error)) throw error;
-          const mapped = mapSftpError(error, filePath);
+          const mapped = mapSftpError(error, plan.filePath);
           if (mapped.code === "NOT_FOUND") {
-            const missing = tracker.observeMissing(cache, target?.opPath || filePath);
+            const missing = tracker.observeMissing(cache, plan.absolutePath);
             if (missing.changed) {
               changed = true;
               metrics.changedFiles += 1;
             }
             fileResults.push({
-              path: target?.rel || filePath,
+              path: plan.target?.rel || plan.filePath,
               exists: false,
               type: null,
               revision: null,
@@ -5108,6 +5168,7 @@ export class RemoteManager {
           }
           const listing = await countedApi.readdir(target.opPath);
           const entries = [];
+          const entryPlans = [];
           for (const item of listing) {
             throwIfAborted(signal);
             if (!item?.filename || item.filename === "." || item.filename === "..") continue;
@@ -5128,29 +5189,45 @@ export class RemoteManager {
                 decision = tracker.decide(cache, absolutePath, metadata, {
                   requireBaseline: false,
                 });
-                let hashed = null;
-                if (decision.needsHash) {
-                  try {
-                    hashed = await hashRegularFile(absolutePath, entry.size);
-                  } catch (error) {
-                    if (isConnectionFailure(error)) throw error;
-                    if (error?.code === "CANCELLED") throw error;
-                    hashed = { revision: null, hashSkipped: true, bytesRead: 0 };
-                  }
-                }
-                accepted = tracker.accept(cache, decision, hashed, metadata);
-                fileObservations.set(absolutePath, accepted);
-                if (accepted.changed) {
-                  changed = true;
-                  metrics.changedFiles += 1;
-                }
-                if (!decision.needsHash) metrics.metadataOnlyFiles += 1;
+                entryPlans.push({
+                  entry,
+                  absolutePath,
+                  metadata,
+                  decision,
+                  size: entry.size,
+                  needsHash: decision.needsHash,
+                });
+              } else {
+                entry.revision = accepted.revision;
+                entry.hashSkipped = accepted.hashSkipped;
+                entry.changed = accepted.changed;
               }
-              entry.revision = accepted.revision;
-              entry.hashSkipped = accepted.hashSkipped;
-              entry.changed = accepted.changed;
             }
             entries.push(entry);
+          }
+          await executeHashes(entryPlans);
+          for (const plan of entryPlans) {
+            let hashed = null;
+            if (plan.needsHash) {
+              const outcome = hashCache.get(plan.absolutePath);
+              if (outcome?.error) {
+                if (isConnectionFailure(outcome.error)) throw outcome.error;
+                if (outcome.error?.code === "CANCELLED") throw outcome.error;
+                hashed = { revision: null, hashSkipped: true, bytesRead: 0 };
+              } else {
+                hashed = outcome;
+              }
+            }
+            const accepted = tracker.accept(cache, plan.decision, hashed, plan.metadata);
+            fileObservations.set(plan.absolutePath, accepted);
+            if (accepted.changed) {
+              changed = true;
+              metrics.changedFiles += 1;
+            }
+            if (!plan.decision.needsHash) metrics.metadataOnlyFiles += 1;
+            plan.entry.revision = accepted.revision;
+            plan.entry.hashSkipped = accepted.hashSkipped;
+            plan.entry.changed = accepted.changed;
           }
           entries.sort(compareEntries);
           if (tracker.observeDirectory(cache, target.rel || directoryPath || ".", entries)) {
@@ -5202,9 +5279,9 @@ export class RemoteManager {
         directories: directoryResults,
         files: fileResults,
         hashWindowMs: this.changeHashWindowMs,
-        complete: !hashBudgetExceeded,
+        complete: !hashState.exhausted,
         stats: { ...metrics },
-        notices: hashBudgetExceeded
+        notices: hashState.exhausted
           ? ["hash-budget-exhausted: one or more files only retain metadata detection; open files should be rechecked when budget is available"]
           : [],
       };
@@ -5440,6 +5517,8 @@ export class RemoteManager {
       };
       const limits = new Set();
       const startedAtMs = this.now();
+      const deadlineAtMs = startedAtMs + maxDurationMs;
+      const timeBudgetExhausted = () => this.now() >= deadlineAtMs;
       let seenMatches = 0;
       let pendingYield = 0;
       let reservedContentBytes = 0;
@@ -5465,7 +5544,7 @@ export class RemoteManager {
       const acquireContentBudget = async (maximumBytes) => {
         for (;;) {
           throwIfAborted(signal);
-          if (this.now() - startedAtMs >= maxDurationMs) {
+          if (timeBudgetExhausted()) {
             limits.add("time-budget");
             return 0;
           }
@@ -5482,7 +5561,8 @@ export class RemoteManager {
           await waitForContentBudget();
         }
       };
-      const queue = [{ abs: start.opPath, rel: start.rel, depth: 0 }];
+      let queue = [{ abs: start.opPath, rel: start.rel, depth: 0 }];
+      let queueHead = 0;
       const progress = (phase = "searching") => {
         if (typeof onProgress !== "function") return;
         try {
@@ -5506,13 +5586,13 @@ export class RemoteManager {
       };
 
       while (
-        queue.length &&
+        queueHead < queue.length &&
         matches.length < maxResults &&
         scanned.entries < maxEntries &&
         !limits.has("time-budget")
       ) {
         throwIfAborted(signal);
-        if (this.now() - startedAtMs >= maxDurationMs) {
+        if (timeBudgetExhausted()) {
           limits.add("time-budget");
           break;
         }
@@ -5521,7 +5601,13 @@ export class RemoteManager {
           await new Promise((resolve) => setImmediate(resolve));
           throwIfAborted(signal);
         }
-        const directory = queue.shift();
+        const directory = queue[queueHead];
+        queueHead += 1;
+        queue[queueHead - 1] = null;
+        if (queueHead > 2048 && queueHead * 2 >= queue.length) {
+          queue = queue.slice(queueHead);
+          queueHead = 0;
+        }
         scanned.directories += 1;
         let listing;
         try {
@@ -5547,7 +5633,7 @@ export class RemoteManager {
             limits.add("entry-budget");
             break;
           }
-          if (this.now() - startedAtMs >= maxDurationMs) {
+          if (timeBudgetExhausted()) {
             limits.add("time-budget");
             break;
           }
@@ -5594,7 +5680,10 @@ export class RemoteManager {
 
           const size = Number(item.attrs?.size || 0);
           if (mode !== "names") {
-            if (size > maxFileBytes) limits.add("file-size-limit");
+            if (size > maxFileBytes) {
+              limits.add("file-size-limit");
+              continue;
+            }
             contentTasks.push({ childAbs, childRel });
           }
           if (pendingYield % 16 === 0) progress();
@@ -5609,6 +5698,10 @@ export class RemoteManager {
                 limits.add("result-limit");
                 return null;
               }
+              if (limits.has("time-budget") || timeBudgetExhausted()) {
+                limits.add("time-budget");
+                return null;
+              }
               const readLimit = await acquireContentBudget(maxFileBytes);
               if (!readLimit) return null;
               try {
@@ -5621,8 +5714,11 @@ export class RemoteManager {
                   contextLines,
                   maxEntries: maxResults,
                   signal,
+                  deadlineAtMs,
+                  now: () => this.now(),
                 });
                 scanned.contentBytes += result.bytesRead;
+                if (result.timeBudgetReached) limits.add("time-budget");
                 if (result.limitReached) {
                   limits.add(readLimit < maxFileBytes
                     ? "content-budget"
@@ -5667,13 +5763,14 @@ export class RemoteManager {
           progress();
         }
       }
-      if (queue.length) limits.add("pending-queue");
+      const pendingDirectories = queue.length - queueHead;
+      if (pendingDirectories > 0) limits.add("pending-queue");
       if (matches.length >= maxResults) limits.add("result-limit");
       if (scanned.entries >= maxEntries) limits.add("entry-budget");
       progress("complete");
       const budgetReasons = [...limits].filter((reason) =>
         !["result-limit", "pending-queue"].includes(reason));
-      const truncated = limits.size > 0 || queue.length > 0 || seenMatches > offset + matches.length;
+      const truncated = limits.size > 0 || pendingDirectories > 0 || seenMatches > offset + matches.length;
       return {
         connectionId: session.connectionId,
         workspaceId: session.workspaceId,
@@ -5685,7 +5782,7 @@ export class RemoteManager {
         matches: matches.slice(0, maxResults),
         count: Math.min(matches.length, maxResults),
         truncated,
-        partial: budgetReasons.length > 0 || queue.length > 0,
+        partial: budgetReasons.length > 0 || pendingDirectories > 0,
         hasMore: truncated,
         matchedCount: seenMatches,
         offset,

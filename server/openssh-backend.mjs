@@ -26,6 +26,7 @@ class ByteTail {
   constructor(limit = MAX_STDERR_BYTES) {
     this.limit = limit;
     this.chunks = [];
+    this.chunkHead = 0;
     this.size = 0;
   }
 
@@ -33,21 +34,26 @@ class ByteTail {
     const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
     this.chunks.push(bytes);
     this.size += bytes.length;
-    while (this.size > this.limit && this.chunks.length) {
-      const first = this.chunks[0];
+    while (this.size > this.limit && this.chunkHead < this.chunks.length) {
+      const first = this.chunks[this.chunkHead];
       if (this.size - first.length <= this.limit) {
         const excess = this.size - this.limit;
-        this.chunks[0] = first.subarray(excess);
+        this.chunks[this.chunkHead] = first.subarray(excess);
         this.size -= excess;
         break;
       }
-      this.chunks.shift();
+      this.chunks[this.chunkHead] = null;
+      this.chunkHead += 1;
       this.size -= first.length;
+    }
+    if (this.chunkHead > 2048 && this.chunkHead * 2 >= this.chunks.length) {
+      this.chunks = this.chunks.slice(this.chunkHead);
+      this.chunkHead = 0;
     }
   }
 
   toString() {
-    return Buffer.concat(this.chunks).toString("utf8");
+    return Buffer.concat(this.chunks.slice(this.chunkHead)).toString("utf8");
   }
 }
 

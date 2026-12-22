@@ -2,6 +2,40 @@ import { RemoteError } from "./errors.mjs";
 
 const MAX_REFRESH_QUEUE = 4096;
 
+class RefreshQueue {
+  constructor() {
+    this.items = [];
+    this.head = 0;
+  }
+
+  get length() {
+    return this.items.length - this.head;
+  }
+
+  push(value) {
+    this.items.push(value);
+  }
+
+  includes(value) {
+    for (let index = this.head; index < this.items.length; index += 1) {
+      if (this.items[index] === value) return true;
+    }
+    return false;
+  }
+
+  shift() {
+    if (this.head >= this.items.length) return undefined;
+    const value = this.items[this.head];
+    this.items[this.head] = null;
+    this.head += 1;
+    if (this.head > 512 && this.head * 2 >= this.items.length) {
+      this.items = this.items.slice(this.head);
+      this.head = 0;
+    }
+    return value;
+  }
+}
+
 export class FairRefreshScheduler {
   constructor({ maxQueue = 512 } = {}) {
     const configured = Number(maxQueue);
@@ -9,7 +43,7 @@ export class FairRefreshScheduler {
       ? Math.max(1, Math.min(MAX_REFRESH_QUEUE, Math.floor(configured)))
       : 512;
     this.buckets = new Map();
-    this.order = [];
+    this.order = new RefreshQueue();
     this.dedupe = new Map();
     this.running = false;
     this.stats = {
@@ -66,7 +100,7 @@ export class FairRefreshScheduler {
       settled: false,
     };
     this.dedupe.set(key, job);
-    if (!this.buckets.has(workspaceId)) this.buckets.set(workspaceId, []);
+    if (!this.buckets.has(workspaceId)) this.buckets.set(workspaceId, new RefreshQueue());
     this.buckets.get(workspaceId).push(job);
     if (!this.order.includes(workspaceId)) this.order.push(workspaceId);
     this.stats.maxQueueObserved = Math.max(this.stats.maxQueueObserved, this._size());

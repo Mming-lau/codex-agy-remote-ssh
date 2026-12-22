@@ -1,6 +1,7 @@
 import http from "node:http";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { RemoteError } from "./errors.mjs";
+import { normalizePolicyMode } from "./remote-policy.mjs";
 
 const MAX_BODY_BYTES = 24 * 1024;
 const REQUEST_TIMEOUT_MS = 2 * 60 * 1000;
@@ -8,6 +9,8 @@ const MAX_TIMEOUT_MS = 15 * 60 * 1000;
 const MAX_PENDING_REQUESTS = 32;
 const MAX_ASKPASS_HELPERS = 1024;
 const MAX_RETAINED_ASKPASS = 2048;
+const MAX_POLICY_APPROVALS = 32;
+const POLICY_APPROVAL_TTL_MS = 60 * 1000;
 
 function boundedInteger(value, fallback, minimum, maximum) {
   const number = Number(value);
@@ -84,6 +87,7 @@ export class AuthBroker {
     this.pending = new Map();
     this.askpassHelpers = new Map();
     this.retainedAskpass = new Map();
+    this.policyApprovals = new Map();
     this.server = null;
     this.origin = "";
     this.nextId = 1;
@@ -108,6 +112,7 @@ export class AuthBroker {
       request.cancel(new RemoteError("CANCELLED", "Authentication was cancelled"));
     }
     this.pending.clear();
+    this.policyApprovals.clear();
     this.clearAllRetained();
     this.askpassHelpers.clear();
     if (!this.server) return;
@@ -196,6 +201,73 @@ export class AuthBroker {
     return [...this.pending.values()]
       .filter((entry) => !entry.settled)
       .map((entry) => entry.publicRequest);
+  }
+
+  _prunePolicyApprovals(now = Date.now()) {
+    for (const [key, approval] of this.policyApprovals) {
+      if (approval.expiresAtMs <= now) this.policyApprovals.delete(key);
+    }
+  }
+
+  issuePolicyApproval({ workspaceId, policyMode } = {}) {
+    const target = typeof workspaceId === "string" ? workspaceId.trim() : "";
+    if (!target || target.length > 64) {
+      throw new RemoteError(
+        "INVALID_POLICY_APPROVAL",
+        "Policy approval requires an explicit workspace id",
+      );
+    }
+    const normalizedMode = normalizePolicyMode(policyMode);
+    this._prunePolicyApprovals();
+    while (this.policyApprovals.size >= MAX_POLICY_APPROVALS) {
+      const oldest = this.policyApprovals.keys().next().value;
+      if (oldest === undefined) break;
+      this.policyApprovals.delete(oldest);
+    }
+    const token = randomBytes(32).toString("base64url");
+    const expiresAtMs = Date.now() + POLICY_APPROVAL_TTL_MS;
+    this.policyApprovals.set(digest(token).toString("hex"), {
+      workspaceId: target,
+      policyMode: normalizedMode,
+      expiresAtMs,
+    });
+    void this.audit?.record("workspace.policy_approved", {
+      workspaceId: target,
+      policyMode: normalizedMode,
+    });
+    return {
+      approvalToken: token,
+      expiresAt: new Date(expiresAtMs).toISOString(),
+    };
+  }
+
+  consumePolicyApproval(token, { workspaceId, policyMode } = {}) {
+    if (typeof token !== "string" || token.length < 20 || token.length > 256) {
+      throw new RemoteError(
+        "POLICY_APPROVAL_REQUIRED",
+        "Changing session policy requires a fresh one-time approval from the sidebar policy control",
+      );
+    }
+    const key = digest(token).toString("hex");
+    const approval = this.policyApprovals.get(key);
+    this.policyApprovals.delete(key);
+    if (!approval || approval.expiresAtMs <= Date.now()) {
+      throw new RemoteError(
+        "POLICY_APPROVAL_REQUIRED",
+        "The session policy approval is missing, expired, or already used; confirm the change again in the sidebar",
+      );
+    }
+    const requestedMode = normalizePolicyMode(policyMode);
+    if (approval.workspaceId !== workspaceId || approval.policyMode !== requestedMode) {
+      throw new RemoteError(
+        "POLICY_APPROVAL_MISMATCH",
+        "The session policy approval does not match this workspace and requested mode",
+      );
+    }
+    return {
+      workspaceId: approval.workspaceId,
+      policyMode: approval.policyMode,
+    };
   }
 
   createAskpassHelper(context = {}) {
@@ -516,6 +588,15 @@ export class AuthBroker {
           persistError: persistError ? true : false,
         });
         this._send(response, 200, { accepted: true, persisted, persistError });
+        return;
+      }
+      if (request.method === "POST" && request.url === "/policy/approve") {
+        const body = await this._json(request);
+        const approval = this.issuePolicyApproval({
+          workspaceId: body.workspaceId,
+          policyMode: body.policyMode,
+        });
+        this._send(response, 200, approval);
         return;
       }
       if (request.method === "POST" && request.url === "/cancel") {

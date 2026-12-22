@@ -54,7 +54,7 @@ function spawnCapture(command, args, { input = null, env = process.env } = {}) {
   });
 }
 
-function windowsCredentialScript(operation) {
+function windowsCredentialServiceScript() {
   const source = [
     "using System;",
     "using System.Runtime.InteropServices;",
@@ -108,25 +108,201 @@ function windowsCredentialScript(operation) {
     "  [DllImport(\"advapi32.dll\")] static extern void CredFree(IntPtr buffer);",
     "}",
   ].join("\n");
-  const call = operation === "delete"
-    ? `[RemoteCredentialNative]::Delete($obj.target)`
-    : operation === "write"
-      ? `[RemoteCredentialNative]::Write($obj.target,$obj.secret)`
-      : `[RemoteCredentialNative]::Read($obj.target)`;
-  const prefix = [
+  return [
     "$ErrorActionPreference = 'Stop'",
     `Add-Type -TypeDefinition @'\n${source}\n'@`,
-    "$obj = ([Console]::In.ReadToEnd() | ConvertFrom-Json)",
-  ];
-  if (operation === "probe") {
-    return [
-      ...prefix,
-      "$probe = [RemoteCredentialNative]::Write($obj.target,'credential-manager-probe')",
-      "if ($probe -eq 'ok') { $probe = [RemoteCredentialNative]::Delete($obj.target) }",
-      "[Console]::Out.Write($probe)",
-    ].join("\n");
+    "$inputLines = [Console]::In",
+    "while ($null -ne ($line = $inputLines.ReadLine())) {",
+    "  try {",
+    "    if (-not $line.Trim()) { continue }",
+    "    $obj = $line | ConvertFrom-Json",
+    "    switch ($obj.op) {",
+    "      'write' { $result = [RemoteCredentialNative]::Write($obj.target,$obj.secret) }",
+    "      'read' { $result = [RemoteCredentialNative]::Read($obj.target) }",
+    "      'delete' { $result = [RemoteCredentialNative]::Delete($obj.target) }",
+    "      'probe' {",
+    "        $result = [RemoteCredentialNative]::Write($obj.target,'credential-manager-probe')",
+    "        if ($result -eq 'ok') { $result = [RemoteCredentialNative]::Delete($obj.target) }",
+    "      }",
+    "      default { throw 'Unsupported credential operation' }",
+    "    }",
+    "    $response = @{ id = $obj.id; ok = $true; output = [string]$result } | ConvertTo-Json -Compress",
+    "  } catch {",
+    "    $response = @{ id = $obj.id; ok = $false; error = $_.Exception.Message } | ConvertTo-Json -Compress",
+    "  }",
+    "  [Console]::Out.WriteLine($response)",
+    "  [Console]::Out.Flush()",
+    "}",
+  ].join("\n");
+}
+
+class WindowsCredentialHelper {
+  constructor({ env = process.env } = {}) {
+    this.env = env;
+    this.child = null;
+    this.closed = null;
+    this.stdoutBuffer = "";
+    this.stderrBuffer = "";
+    this.nextId = 1;
+    this.pending = new Map();
+    this.chain = Promise.resolve();
+    this.idleTimer = null;
   }
-  return [...prefix, `[Console]::Out.Write(${call})`].join("\n");
+
+  _setReferenced(active) {
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = null;
+    }
+    const child = this.child;
+    if (!child) return;
+    for (const stream of [child.stdin, child.stdout, child.stderr]) {
+      if (active) stream?.ref?.();
+      else stream?.unref?.();
+    }
+    if (active) child.ref?.();
+    else {
+      child.unref?.();
+      this.idleTimer = setTimeout(() => {
+        void this.close();
+      }, 30000);
+      this.idleTimer.unref?.();
+    }
+  }
+
+  _start() {
+    if (this.child) return;
+    const encoded = Buffer.from(windowsCredentialServiceScript(), "utf16le").toString("base64");
+    const child = spawn("powershell.exe", [
+      "-NoLogo",
+      "-NoProfile",
+      "-NonInteractive",
+      "-EncodedCommand",
+      encoded,
+    ], {
+      env: this.env,
+      shell: false,
+      windowsHide: true,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    this.child = child;
+    this.stdoutBuffer = "";
+    this.stderrBuffer = "";
+    child.stdout.on("data", (chunk) => {
+      this.stdoutBuffer += chunk.toString("utf8");
+      if (this.stdoutBuffer.length > 1024 * 1024) {
+        child.kill();
+        return;
+      }
+      let newline;
+      while ((newline = this.stdoutBuffer.indexOf("\n")) >= 0) {
+        const line = this.stdoutBuffer.slice(0, newline).trim();
+        this.stdoutBuffer = this.stdoutBuffer.slice(newline + 1);
+        if (!line) continue;
+        let response;
+        try {
+          response = JSON.parse(line);
+        } catch {
+          child.kill();
+          break;
+        }
+        const waiter = this.pending.get(response.id);
+        if (!waiter) continue;
+        this.pending.delete(response.id);
+        clearTimeout(waiter.timer);
+        if (response.ok === true) waiter.resolve(String(response.output ?? ""));
+        else waiter.reject(new Error(String(response.error || "Windows Credential Manager failed").slice(0, 240)));
+        if (!this.pending.size) this._setReferenced(false);
+      }
+    });
+    child.stderr.on("data", (chunk) => {
+      if (this.stderrBuffer.length < 1000) this.stderrBuffer += chunk.toString("utf8");
+    });
+    const fail = (error) => {
+      if (this.child !== child) return;
+      this.child = null;
+      if (this.idleTimer) {
+        clearTimeout(this.idleTimer);
+        this.idleTimer = null;
+      }
+      for (const waiter of this.pending.values()) {
+        clearTimeout(waiter.timer);
+        waiter.reject(error instanceof Error ? error : new Error(String(error || "Credential helper closed")));
+      }
+      this.pending.clear();
+    };
+    child.once("error", fail);
+    child.once("close", (code) => {
+      const detail = this.stderrBuffer.replace(/\s+/gu, " ").trim().slice(0, 160);
+      fail(new Error(`credential provider exited with code ${code ?? "unknown"}${detail ? `: ${detail}` : ""}`));
+    });
+  }
+
+  _requestNow(operation, payload) {
+    return new Promise((resolve, reject) => {
+      this._start();
+      const child = this.child;
+      if (!child || !child.stdin.writable) {
+        reject(new Error("credential provider is unavailable"));
+        return;
+      }
+      const id = this.nextId++;
+      this._setReferenced(true);
+      const timer = setTimeout(() => {
+        const waiter = this.pending.get(id);
+        if (!waiter) return;
+        this.pending.delete(id);
+        reject(new Error("credential provider request timed out"));
+        child.kill();
+      }, 30000);
+      timer.unref?.();
+      this.pending.set(id, { resolve, reject, timer });
+      child.stdin.write(`${JSON.stringify({ id, op: operation, ...payload })}\n`, (error) => {
+        if (!error) return;
+        const waiter = this.pending.get(id);
+        if (!waiter) return;
+        clearTimeout(waiter.timer);
+        this.pending.delete(id);
+        reject(error);
+        if (!this.pending.size) this._setReferenced(false);
+      });
+    });
+  }
+
+  request(operation, payload = {}) {
+    const run = this.chain.then(() => this._requestNow(operation, payload));
+    this.chain = run.catch(() => {});
+    return run;
+  }
+
+  async close() {
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = null;
+    }
+    const child = this.child;
+    this.child = null;
+    if (!child) return;
+    for (const waiter of this.pending.values()) {
+      clearTimeout(waiter.timer);
+      waiter.reject(new Error("credential provider was closed"));
+    }
+    this.pending.clear();
+    child.stdin.end();
+    const closed = new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        child.kill();
+        resolve();
+      }, 1000);
+      timer.unref?.();
+      child.once("close", () => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+    this.closed = closed;
+    return closed;
+  }
 }
 
 export class SecureCredentialStore {
@@ -144,6 +320,20 @@ export class SecureCredentialStore {
     this.indexPath = path.join(this.directory, "index.json");
     this.queue = Promise.resolve();
     this._description = null;
+    this.windowsCredentials = null;
+  }
+
+  _windowsCredential(operation, payload) {
+    if (!this.windowsCredentials) {
+      this.windowsCredentials = new WindowsCredentialHelper({ env: this.env });
+    }
+    return this.windowsCredentials.request(operation, payload);
+  }
+
+  async close() {
+    const helper = this.windowsCredentials;
+    this.windowsCredentials = null;
+    await helper?.close();
   }
 
   async _providerDescription() {
@@ -156,17 +346,8 @@ export class SecureCredentialStore {
     }
     if (this.platform === "win32") {
       try {
-        const { stdout } = await spawnCapture("powershell.exe", [
-          "-NoLogo",
-          "-NoProfile",
-          "-NonInteractive",
-          "-Command",
-          windowsCredentialScript("probe"),
-        ], {
-          input: JSON.stringify({
-            target: `RemoteSSHWorkbench/probe-${process.pid}-${randomBytes(4).toString("hex")}`,
-          }),
-          env: this.env,
+        const stdout = await this._windowsCredential("probe", {
+          target: `RemoteSSHWorkbench/probe-${process.pid}-${randomBytes(4).toString("hex")}`,
         });
         if (stdout.trim() === "ok") {
           return { available: true, provider: "windows-credential-manager", persistent: true };
@@ -301,17 +482,10 @@ export class SecureCredentialStore {
   async _protect(plaintext, id) {
     if (this.provider?.protect) return this.provider.protect(plaintext, this.env);
     if (this.platform === "win32") {
-      const { stdout } = await spawnCapture(
-        "powershell.exe",
-        ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", windowsCredentialScript("write")],
-        {
-          input: JSON.stringify({
-            target: `RemoteSSHWorkbench/${id}`,
-            secret: plaintext,
-          }),
-          env: this.env,
-        },
-      );
+      const stdout = await this._windowsCredential("write", {
+        target: `RemoteSSHWorkbench/${id}`,
+        secret: plaintext,
+      });
       if (stdout.trim() !== "ok") {
         throw new Error(`Windows Credential Manager rejected the write (${stdout.trim().slice(0, 80)})`);
       }
@@ -334,14 +508,9 @@ export class SecureCredentialStore {
   async _unprotect(ciphertext, id) {
     if (this.provider?.unprotect) return this.provider.unprotect(ciphertext, this.env);
     if (this.platform === "win32") {
-      const { stdout } = await spawnCapture(
-        "powershell.exe",
-        ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", windowsCredentialScript("read")],
-        {
-          input: JSON.stringify({ target: `RemoteSSHWorkbench/${id}` }),
-          env: this.env,
-        },
-      );
+      const stdout = await this._windowsCredential("read", {
+        target: `RemoteSSHWorkbench/${id}`,
+      });
       if (!stdout.trim().startsWith("ok:")) {
         throw new Error("Windows Credential Manager could not read the credential");
       }
@@ -363,7 +532,7 @@ export class SecureCredentialStore {
   async save(context, payload) {
     return this._serialize(async () => {
       const values = this._validatePayload(context, payload);
-      const provider = await this._providerDescription();
+      const provider = await this.describe();
       if (!provider.available) {
         throw new RemoteError("CREDENTIAL_PROVIDER_UNAVAILABLE", provider.reason || "Secure credential storage is unavailable");
       }
@@ -413,7 +582,7 @@ export class SecureCredentialStore {
 
   async load(context) {
     if (!ALLOWED_KINDS.has(String(context?.kind || ""))) return null;
-    const provider = await this._providerDescription();
+    const provider = await this.describe();
     if (!provider.available) return null;
     const id = slotId(context);
     const index = await this._readIndex();
@@ -460,11 +629,9 @@ export class SecureCredentialStore {
           ], { env: this.env }).catch(() => {});
         }
         if (this.platform === "win32" && !this.provider) {
-          await spawnCapture(
-            "powershell.exe",
-            ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", windowsCredentialScript("delete")],
-            { input: JSON.stringify({ target: `RemoteSSHWorkbench/${id}` }), env: this.env },
-          ).catch(() => {});
+          await this._windowsCredential("delete", {
+            target: `RemoteSSHWorkbench/${id}`,
+          }).catch(() => {});
         }
         await fs.rm(path.join(this.directory, slot.file), { force: true });
         delete index.slots[id];
@@ -492,11 +659,9 @@ export class SecureCredentialStore {
       }
       if (this.platform === "win32" && !this.provider) {
         for (const id of Object.keys(index.slots)) {
-          await spawnCapture(
-            "powershell.exe",
-            ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", windowsCredentialScript("delete")],
-            { input: JSON.stringify({ target: `RemoteSSHWorkbench/${id}` }), env: this.env },
-          ).catch(() => {});
+          await this._windowsCredential("delete", {
+            target: `RemoteSSHWorkbench/${id}`,
+          }).catch(() => {});
         }
       }
       await fs.rm(this.directory, { recursive: true, force: true });

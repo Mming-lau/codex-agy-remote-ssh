@@ -6,8 +6,8 @@ import { McpServer } from "./mcp-server.mjs";
 import { createAuthBroker } from "./auth-broker.mjs";
 import { SecureCredentialStore } from "./credential-store.mjs";
 import { AuditLog } from "./audit.mjs";
+import { VERSION } from "./version.mjs";
 
-const VERSION = "1.0.0";
 const MAX_PENDING_DISPATCHES = 256;
 const store = new ConfigStore();
 const audit = new AuditLog({ dataDir: store.dataDirectory });
@@ -19,6 +19,7 @@ const backend = new WorkbenchTools({
   configStore: store,
   audit,
   credentialStore,
+  operatorApprovals: authBroker,
 });
 const server = new McpServer({ backend, version: VERSION, authBroker });
 const controllers = new Map();
@@ -101,6 +102,7 @@ function shutdown() {
   shutdownPromise = Promise.allSettled([
     manager.closeAll(),
     authBroker.close(),
+    credentialStore.close(),
     backendClosed,
     Promise.race([pending, grace]),
   ]).then(() => Promise.race([audit.close(), grace]));

@@ -20,6 +20,7 @@ import { LspService } from "./lsp.mjs";
 import { RemoteEnvironmentService } from "./environment-info.mjs";
 import { RemoteInspectionService } from "./remote-inspection.mjs";
 import { assertToolAllowed, describePolicy, normalizePolicyMode } from "./remote-policy.mjs";
+import { validateToolInput } from "./input-validation.mjs";
 
 const idProp = {
   type: "string",
@@ -1667,7 +1668,7 @@ TOOL_DEFINITIONS.push({
 TOOL_DEFINITIONS.push({
   name: "remote_set_policy",
   title: "Set remote session policy",
-  description: "Change the effective policy for one remote workspace. Read-only rejects arbitrary commands and remote mutations; workspace-write preserves existing workspace operations but is not an OS sandbox; danger-full-access acknowledges unrestricted SSH-account access. Requires confirm=true.",
+  description: "Change the effective policy for one remote workspace after the user explicitly confirms it in the sidebar. A model-supplied confirmation is insufficient: approvalToken must be the fresh one-time token issued by that sidebar control for this exact workspace and mode. Read-only rejects arbitrary commands and remote mutations; workspace-write is not an OS sandbox; danger-full-access acknowledges unrestricted SSH-account access.",
   inputSchema: objectSchema({
     connectionId: idProp,
     policyMode: {
@@ -1675,7 +1676,13 @@ TOOL_DEFINITIONS.push({
       enum: ["read-only", "workspace-write", "danger-full-access"],
     },
     confirm: { type: "boolean", const: true },
-  }, ["connectionId", "policyMode", "confirm"]),
+    approvalToken: {
+      type: "string",
+      minLength: 20,
+      maxLength: 256,
+      description: "Fresh one-time token issued only by the sidebar's user-confirmed policy control.",
+    },
+  }, ["connectionId", "policyMode", "confirm", "approvalToken"]),
   annotations: { title: "Set remote session policy", readOnlyHint: false, openWorldHint: false },
 });
 
@@ -2137,6 +2144,22 @@ TOOL_DEFINITIONS.push({
   },
 });
 
+function freezeSchema(value) {
+  if (!value || typeof value !== "object" || Object.isFrozen(value)) return value;
+  for (const child of Object.values(value)) freezeSchema(child);
+  return Object.freeze(value);
+}
+
+const toolNames = new Set();
+for (const definition of TOOL_DEFINITIONS) {
+  if (toolNames.has(definition.name)) {
+    throw new Error(`Duplicate tool definition: ${definition.name}`);
+  }
+  toolNames.add(definition.name);
+  freezeSchema(definition);
+}
+Object.freeze(TOOL_DEFINITIONS);
+
 export class WorkbenchTools {
   constructor({
     manager,
@@ -2144,6 +2167,7 @@ export class WorkbenchTools {
     sshAliases = scanSshConfigAliases,
     audit = null,
     credentialStore = null,
+    operatorApprovals = null,
     env = process.env,
   }) {
     this.manager = manager;
@@ -2151,6 +2175,7 @@ export class WorkbenchTools {
     this.sshAliases = sshAliases;
     this.sshConfigCache = null;
     this.audit = audit || new AuditLog({ dataDir: this.store.dataDirectory });
+    this.operatorApprovals = operatorApprovals;
     this.git = new GitService({ manager });
     this.transfers = new TransferService({ manager });
     this.searchJobs = new SearchJobService({ manager });
@@ -2252,8 +2277,25 @@ export class WorkbenchTools {
   }
 
   async call(name, args = {}, context = {}) {
-    const input = args && typeof args === "object" && !Array.isArray(args) ? args : {};
     try {
+      if (args !== undefined && args !== null && (typeof args !== "object" || Array.isArray(args))) {
+        throw new RemoteError("INVALID_ARGUMENT", "Tool arguments must be an object");
+      }
+      const input = args || {};
+      const definition = TOOL_DEFINITIONS.find((item) => item.name === name);
+      if (definition) {
+        try {
+          validateToolInput(definition.inputSchema, input);
+        } catch (error) {
+          const missingTarget = error?.code === "INVALID_ARGUMENT" &&
+            error?.details?.keyword === "anyOf" &&
+            Array.isArray(definition.inputSchema?.anyOf) &&
+            !input.workspaceId &&
+            !input.connectionId;
+          if (!missingTarget) throw error;
+          // _resolveTarget reports the stable TARGET_REQUIRED error before any handler runs.
+        }
+      }
       const result = await this._dispatch(name, input, context);
       return {
         isError: false,
@@ -3162,18 +3204,27 @@ export class WorkbenchTools {
       return result;
     }
     if (name === "remote_get_policy") {
-      const binding = typeof this.store.getConnectionForWorkspace === "function"
-        ? await this.store.getConnectionForWorkspace(targetId).catch(() => null)
-        : null;
+      const binding = await this.store.getConnectionForWorkspace(targetId);
       return {
-        workspaceId: binding?.workspaceId || targetId,
-        connectionId: binding?.connectionId || null,
-        ...describePolicy(policyMode || "workspace-write"),
+        workspaceId: binding.workspaceId,
+        connectionId: binding.connectionId,
+        ...describePolicy(policyMode),
       };
     }
     if (name === "remote_set_policy") {
       requireConfirm(input);
       const nextPolicy = normalizePolicyMode(input.policyMode);
+      if (typeof this.operatorApprovals?.consumePolicyApproval !== "function") {
+        throw new RemoteError(
+          "POLICY_APPROVAL_UNAVAILABLE",
+          "Operator approval is unavailable; change the session policy from the sidebar",
+        );
+      }
+      const binding = await this.store.getConnectionForWorkspace(targetId);
+      this.operatorApprovals.consumePolicyApproval(input.approvalToken, {
+        workspaceId: binding.workspaceId,
+        policyMode: nextPolicy,
+      });
       const result = await this.store.setWorkspacePolicy(targetId, nextPolicy);
       await this.audit.record("workspace.policy", {
         workspaceId: result.workspaceId,

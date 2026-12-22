@@ -66,6 +66,8 @@ export async function searchFileContent({
   contextLines = 0,
   maxEntries = 1,
   signal,
+  deadlineAtMs = null,
+  now = Date.now,
 }) {
   const handle = await api.open(absolutePath, "r");
   const decoder = new TextDecoder("utf-8", { fatal: false });
@@ -74,6 +76,7 @@ export async function searchFileContent({
   const buffer = Buffer.allocUnsafe(SEARCH_READ_CHUNK_BYTES);
   const matches = [];
   const previousLines = [];
+  let previousLineHead = 0;
   let totalRead = 0;
   let binary = false;
   let lineNumber = 1;
@@ -87,6 +90,7 @@ export async function searchFileContent({
   let afterContextRemaining = 0;
   let lineTruncated = false;
   let resultLimitReached = false;
+  let timeBudgetReached = false;
 
   const snippet = (text) => text.trim().slice(0, MAX_SEARCH_SNIPPET_CHARS);
   const emit = (line, text, isContext) => {
@@ -116,7 +120,8 @@ export async function searchFileContent({
     const lineText = literal ? lineHead : regexLine;
     if (regexLineTruncated) lineTruncated = true;
     if (isMatch) {
-      for (const previous of previousLines) {
+      for (let index = previousLineHead; index < previousLines.length; index += 1) {
+        const previous = previousLines[index];
         if (!emit(previous.line, previous.text, true)) break;
       }
       if (!resultLimitReached) emit(lineNumber, lineText, false);
@@ -127,7 +132,10 @@ export async function searchFileContent({
     }
     if (contextLines > 0 && !resultLimitReached) {
       previousLines.push({ line: lineNumber, text: lineText });
-      if (previousLines.length > contextLines) previousLines.shift();
+      if (previousLines.length - previousLineHead > contextLines) {
+        previousLines[previousLineHead] = null;
+        previousLineHead += 1;
+      }
     }
     const keepReading = !resultLimitReached;
     lineNumber += 1;
@@ -170,10 +178,18 @@ export async function searchFileContent({
   try {
     while (totalRead < maxBytes && !resultLimitReached) {
       throwIfAborted(signal);
+      if (deadlineAtMs !== null && now() >= deadlineAtMs) {
+        timeBudgetReached = true;
+        break;
+      }
       const requested = Math.min(buffer.length, maxBytes - totalRead);
       const bytesRead = await api.read(handle, buffer, 0, requested, totalRead);
       if (!bytesRead) break;
       throwIfAborted(signal);
+      if (deadlineAtMs !== null && now() >= deadlineAtMs) {
+        timeBudgetReached = true;
+        break;
+      }
       const chunk = buffer.subarray(0, bytesRead);
       const sampleLength = Math.min(bytesRead, Math.max(0, 8192 - totalRead));
       if (sampleLength > 0 && chunk.subarray(0, sampleLength).includes(0)) {
@@ -198,8 +214,10 @@ export async function searchFileContent({
     matches,
     lineTruncated,
     resultLimitReached,
+    timeBudgetReached,
     limitReached: !binary
       && !resultLimitReached
+      && !timeBudgetReached
       && totalRead >= maxBytes,
   };
 }

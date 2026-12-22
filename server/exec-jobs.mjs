@@ -35,6 +35,7 @@ class OutputRing {
   constructor(maxBytes) {
     this.maxBytes = maxBytes;
     this.chunks = [];
+    this.chunkHead = 0;
     this.retainedBytes = 0;
     this.totalBytes = 0;
     this.droppedBytes = 0;
@@ -54,17 +55,19 @@ class OutputRing {
         offset: absoluteOffset + data.length - keep,
         data: data.subarray(data.length - keep),
       }];
+      this.chunkHead = 0;
       this.retainedBytes = keep;
       return dropped;
     }
     this.chunks.push({ stream, offset: absoluteOffset, data });
     this.retainedBytes += data.length;
     let dropped = 0;
-    while (this.retainedBytes > this.maxBytes && this.chunks.length) {
-      const first = this.chunks[0];
+    while (this.retainedBytes > this.maxBytes && this.chunkHead < this.chunks.length) {
+      const first = this.chunks[this.chunkHead];
       const excess = this.retainedBytes - this.maxBytes;
       if (first.data.length <= excess) {
-        this.chunks.shift();
+        this.chunks[this.chunkHead] = null;
+        this.chunkHead += 1;
         this.retainedBytes -= first.data.length;
         dropped += first.data.length;
       } else {
@@ -74,12 +77,18 @@ class OutputRing {
         dropped += excess;
       }
     }
+    if (this.chunkHead > 2048 && this.chunkHead * 2 >= this.chunks.length) {
+      this.chunks = this.chunks.slice(this.chunkHead);
+      this.chunkHead = 0;
+    }
     this.droppedBytes += dropped;
     return dropped;
   }
 
   startOffset() {
-    return this.chunks.length ? this.chunks[0].offset : this.totalBytes;
+    return this.chunkHead < this.chunks.length
+      ? this.chunks[this.chunkHead].offset
+      : this.totalBytes;
   }
 
   view() {
@@ -113,7 +122,8 @@ class OutputRing {
     const entries = [];
     let cursor = effectiveOffset;
     let consumed = 0;
-    for (const chunk of this.chunks) {
+    for (let index = this.chunkHead; index < this.chunks.length; index += 1) {
+      const chunk = this.chunks[index];
       const chunkEnd = chunk.offset + chunk.data.length;
       if (chunkEnd <= cursor) continue;
       const available = maxBytes - consumed;

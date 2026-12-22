@@ -1,6 +1,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { VERSION } from "./version.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const htmlPath = path.resolve(here, "../assets/remote-workbench.html");
@@ -28,6 +29,7 @@ export async function loadWorkbenchUi(authBroker = null) {
   ]);
   const [css, xterm, fit, unicode, highlight, verilog] = assets;
   const rendered = html
+    .replace("__REMOTE_SSH_VERSION__", () => VERSION)
     .replace(
       "<!-- REMOTE_SSH_XTERM_CSS -->",
       () => `<style id="xterm-styles">\n${css.replace(/<\/style/giu, "<\\/style")}\n</style>`,

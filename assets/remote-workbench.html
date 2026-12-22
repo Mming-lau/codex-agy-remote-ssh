@@ -136,6 +136,15 @@
     .file-icon.symlink { color: var(--warn); }
     .file-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .tree-note { padding: 12px 16px; color: var(--muted); }
+    .tree-more {
+      width: 100%;
+      border: 0;
+      background: transparent;
+      text-align: left;
+      cursor: pointer;
+      color: var(--accent);
+    }
+    .tree-more:hover { background: var(--panel-2); }
     .search-result {
       display: block; width: calc(100% - 12px); margin: 3px 6px; padding: 7px 8px;
       border: 0; border-radius: 6px; background: transparent; text-align: left;
@@ -1539,6 +1548,7 @@
       "Return to workspace-write mode?": "恢复工作区可写模式？",
       "Workspace-write allows remote commands as the SSH user. It is not an operating-system sandbox.": "工作区可写会以 SSH 用户身份允许远程命令；这不是操作系统沙箱。",
       "Switch policy": "切换策略",
+      "Policy changes require confirmation from the sidebar policy control.": "更改会话策略必须从侧栏的策略控件明确确认。",
       "Rendered preview · saved as source": "自动渲染 · 保存后仍为源码",
       "File is too large to preview safely. Switch to source view to inspect it.":
         "文件过大，无法安全预览。请切换到源码视图查看。",
@@ -1687,6 +1697,7 @@
       "Search result page limit reached; refine the query to see more.": "搜索结果分页已达到上限，请缩小查询范围以查看更多。",
       "Partial results; the search is still running.": "当前为部分结果，搜索仍在运行。",
       "Load more results": "加载更多结果",
+      "Load more files ({count} remaining)": "再加载文件（剩余 {count} 个）",
       "Retry search": "重试搜索",
       "Workspace services": "工作区服务",
       "Local mirror": "本地镜像",
@@ -2251,7 +2262,7 @@
           const result = await rpcRequest(
             "ui/initialize",
             {
-              appInfo: { name: "remote-ssh-workbench", version: "1.0.0" },
+              appInfo: { name: "remote-ssh-workbench", version: "__REMOTE_SSH_VERSION__" },
               appCapabilities: { availableDisplayModes: ["inline", "fullscreen"] },
               protocolVersion,
             },
@@ -2295,6 +2306,7 @@
       sshAliases: [],
       activeId: null,
       policy: null,
+      treeDirectoryLimits: new Map(),
       workspaceViews: new Map(),
       closedWorkspaceIds: new Set(),
       pendingAlias: null,
@@ -2373,7 +2385,14 @@
 
     const nodeFor = (path) => {
       if (!state.nodes.has(path)) {
-        state.nodes.set(path, { loaded: false, expanded: false, entries: [], loading: false, error: null });
+        state.nodes.set(path, {
+          loaded: false,
+          expanded: false,
+          entries: [],
+          entriesSignature: null,
+          loading: false,
+          error: null,
+        });
       }
       return state.nodes.get(path);
     };
@@ -2388,6 +2407,7 @@
       const editor = $("editor");
       state.workspaceViews.set(state.activeId, {
         nodes: state.nodes,
+        treeDirectoryLimits: state.treeDirectoryLimits,
         selectedPath: state.selectedPath,
         docs: state.docs,
         activePath: state.activePath,
@@ -2414,6 +2434,7 @@
       const view = state.workspaceViews.get(id);
       if (!view) {
         state.nodes = new Map();
+        state.treeDirectoryLimits = new Map();
         state.selectedPath = null;
         state.docs = new Map();
         state.activePath = null;
@@ -2456,6 +2477,7 @@
         return true;
       }
       state.nodes = view.nodes;
+      state.treeDirectoryLimits = view.treeDirectoryLimits || new Map();
       state.selectedPath = view.selectedPath;
       state.docs = view.docs;
       state.activePath = view.activePath;
@@ -2785,6 +2807,8 @@
     let authRequestActive = null;
     let authPollTimer = null;
     let authPollInFlight = false;
+    let authPollIdleCycles = 0;
+    let authHasPending = false;
     let authCredentialStore = { available: false, provider: "unavailable", persistent: false };
 
     function authChannel() {
@@ -2894,6 +2918,7 @@
       try {
         if (authRequestActive) {
           const current = authChannel() ? await authChannelRequest("/pending") : null;
+          authHasPending = Boolean(current?.requests?.length);
           if (current && !current.requests.some((request) => request.id === authRequestActive)) {
             authRequestActive = null;
             finishModal(null);
@@ -2902,6 +2927,7 @@
         }
         if (!authRequestActive && !modalResolver) {
           const data = await authChannelRequest("/pending");
+          authHasPending = Boolean(data?.requests?.length);
           authCredentialStore = data?.credentialStore || {
             available: false,
             provider: "unavailable",
@@ -2917,7 +2943,13 @@
         if (authPollTimer) clearTimeout(authPollTimer);
         authPollTimer = null;
         if (document.visibilityState !== "hidden") {
-          authPollTimer = setTimeout(pollAuthRequests, 350);
+          if (authRequestActive || authHasPending) {
+            authPollIdleCycles = 0;
+            authPollTimer = setTimeout(pollAuthRequests, 150);
+          } else {
+            authPollIdleCycles = Math.min(3, authPollIdleCycles + 1);
+            authPollTimer = setTimeout(pollAuthRequests, Math.min(1500, 350 * (2 ** authPollIdleCycles)));
+          }
         }
       }
     }
@@ -2935,7 +2967,10 @@
         void cancelAuthRequest(requestId);
         return;
       }
-      if (authChannel() && !authPollTimer) authPollTimer = setTimeout(pollAuthRequests, 120);
+      if (authChannel() && !authPollTimer) {
+        authPollIdleCycles = 0;
+        authPollTimer = setTimeout(pollAuthRequests, 120);
+      }
     });
 
     window.addEventListener("pagehide", () => {
@@ -3003,11 +3038,12 @@
       if (!current) {
         state.policy = null;
         renderPolicyBadge();
-        return;
+        return false;
       }
+      let loaded = false;
       try {
         const result = await callTool("remote_get_policy", { workspaceId: current.id });
-        if (activeConnection()?.id !== current.id) return;
+        if (activeConnection()?.id !== current.id) return false;
         state.policy = {
           workspaceId: result.workspaceId || current.id,
           connectionId: result.connectionId || current.connectionId || null,
@@ -3016,16 +3052,19 @@
         };
         state.policy.workspaceId = result.workspaceId || current.id;
         state.policy.mode = result.mode || result.policyMode || "workspace-write";
-      } catch {
+        loaded = true;
+      } catch (error) {
         if (activeConnection()?.id === current.id) state.policy = null;
+        toast(textError(error), true);
       }
       renderPolicyBadge();
+      return loaded;
     }
 
     async function changePolicy() {
       const current = activeConnection();
       if (!current) return;
-      if (state.policy?.workspaceId !== current.id) await refreshPolicy();
+      if (state.policy?.workspaceId !== current.id && !(await refreshPolicy())) return;
       const currentMode = state.policy?.workspaceId === current.id
         ? state.policy.mode
         : "workspace-write";
@@ -3046,10 +3085,20 @@
         if (!answer) return;
       }
       try {
+        const approval = await authChannelRequest("/policy/approve", {
+          workspaceId: current.id,
+          policyMode: nextMode,
+        });
+        if (!approval?.approvalToken) {
+          const error = new Error(t("Policy changes require confirmation from the sidebar policy control."));
+          error.code = "POLICY_APPROVAL_REQUIRED";
+          throw error;
+        }
         const result = await callTool("remote_set_policy", {
           workspaceId: current.id,
           policyMode: nextMode,
           confirm: true,
+          approvalToken: approval.approvalToken,
         });
         state.policy = {
           ...result,
@@ -3395,6 +3444,7 @@
     function resetWorkspace() {
       cancelAutoRefreshTimer();
       state.nodes = new Map();
+      state.treeDirectoryLimits = new Map();
       state.selectedPath = null;
       state.docs = new Map();
       state.activePath = null;
@@ -4191,6 +4241,7 @@
           includeHidden: true,
         });
         node.entries = result.entries || [];
+        node.entriesSignature = directoryEntriesSignature(node.entries);
         node.loaded = true;
       } catch (error) {
         node.error = error;
@@ -4214,16 +4265,154 @@
       renderTree();
     }
 
+    function directoryEntriesSignature(entries) {
+      let signature = "";
+      for (const entry of entries || []) {
+        signature += JSON.stringify([
+          entry.name,
+          entry.path,
+          entry.type,
+          entry.isDirectory === true,
+          entry.size ?? null,
+          entry.mtimeMs ?? null,
+          entry.permissions ?? null,
+          entry.linkTarget ?? null,
+        ]) + "\n";
+      }
+      return signature;
+    }
+
+    function treeRowSignature(entry, depth) {
+      const expanded = entry.isDirectory && nodeFor(entry.path).expanded === true;
+      return JSON.stringify([
+        entry.path,
+        entry.name,
+        entry.type,
+        entry.isDirectory === true,
+        entry.size ?? null,
+        entry.mtimeMs ?? null,
+        entry.permissions ?? null,
+        entry.linkTarget ?? null,
+        depth,
+        expanded,
+      ]);
+    }
+
+    function reconcileTreeContents(tree, desired) {
+      for (let index = 0; index < desired.length; index += 1) {
+        const current = tree.children[index] || null;
+        if (current !== desired[index]) tree.insertBefore(desired[index], current);
+      }
+      while (tree.children.length > desired.length) {
+        tree.lastElementChild.remove();
+      }
+    }
+
+    function createTreeRow(entry, depth, existingRows) {
+      const signature = treeRowSignature(entry, depth);
+      const existing = existingRows.get(entry.path);
+      if (existing && existing.dataset.renderSignature === signature) {
+        existing.classList.toggle("selected", state.selectedPath === entry.path);
+        return existing;
+      }
+      const row = document.createElement("div");
+      row.className = `tree-row${state.selectedPath === entry.path ? " selected" : ""}`;
+      row.dataset.path = entry.path;
+      row.dataset.renderSignature = signature;
+      row.setAttribute("role", "treeitem");
+      row.style.paddingLeft = `${6 + depth * 12}px`;
+      const twisty = document.createElement("button");
+      twisty.className = "twisty";
+      twisty.type = "button";
+      if (entry.isDirectory) {
+        twisty.appendChild(iconSvg(nodeFor(entry.path).expanded ? "chevronDown" : "chevronRight"));
+      } else {
+        twisty.classList.add("spacer");
+      }
+      twisty.disabled = !entry.isDirectory;
+      twisty.setAttribute("aria-label", entry.isDirectory ? t("Toggle folder") : "");
+      twisty.addEventListener("click", (event) => {
+        event.stopPropagation();
+        void toggleDirectory(entry.path);
+      });
+      const label = document.createElement("button");
+      label.className = "file-label";
+      label.type = "button";
+      const icon = document.createElement("span");
+      icon.className = `file-icon${entry.isDirectory ? " directory" : entry.type === "symlink" ? " symlink" : ""}`;
+      icon.appendChild(
+        iconSvg(
+          entry.isDirectory
+            ? nodeFor(entry.path).expanded
+              ? "folderOpen"
+              : "folder"
+            : entry.type === "symlink"
+              ? "link"
+              : "file",
+        ),
+      );
+      const name = document.createElement("span");
+      name.className = "file-name";
+      name.textContent = entry.name;
+      label.append(icon, name);
+      label.addEventListener("click", () => {
+        selectPath(entry.path);
+        if (entry.isDirectory) void toggleDirectory(entry.path);
+        else if (entry.type === "file") void openFile(entry.path);
+        else toast(t("Symlink selected; use the context menu to manage it"), false);
+      });
+      row.addEventListener("contextmenu", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        selectPath(entry.path);
+        openTreeContextMenu(event.clientX, event.clientY, entry);
+      });
+      row.append(twisty, label);
+      return row;
+    }
+
+    function appendFolder(desired, path, depth, existingRows) {
+      const pageSize = 200;
+      const node = nodeFor(path);
+      const entries = node.entries || [];
+      const limit = Math.max(pageSize, Number(state.treeDirectoryLimits.get(path)) || pageSize);
+      for (const entry of entries.slice(0, limit)) {
+        desired.push(createTreeRow(entry, depth, existingRows));
+        if (entry.isDirectory && nodeFor(entry.path).expanded) {
+          appendFolder(desired, entry.path, depth + 1, existingRows);
+        }
+      }
+      const remaining = entries.length - limit;
+      if (remaining > 0) {
+        const more = document.createElement("button");
+        more.type = "button";
+        more.className = "tree-note tree-more";
+        more.style.paddingLeft = `${6 + depth * 12}px`;
+        more.textContent = t("Load more files ({count} remaining)", { count: remaining });
+        more.addEventListener("click", () => {
+          state.treeDirectoryLimits.set(path, limit + pageSize);
+          renderTree();
+        });
+        desired.push(more);
+      }
+    }
+
     function renderTree() {
       const tree = $("tree");
       const scrollTop = tree.scrollTop;
-      tree.replaceChildren();
+      const existingRows = new Map();
+      for (const row of tree.children) {
+        if (row.classList?.contains("tree-row") && row.dataset.path) {
+          existingRows.set(row.dataset.path, row);
+        }
+      }
+      const desired = [];
       if (state.refreshIncomplete) {
         const notice = document.createElement("div");
         notice.className = "tree-note refresh-warning";
         notice.textContent = t("Remote change check was incomplete; some changes may not be visible yet.");
         notice.title = state.refreshNotice || "";
-        tree.appendChild(notice);
+        desired.push(notice);
       }
       const connection = activeConnection();
       if (!connection) {
@@ -4234,7 +4423,8 @@
         hint.className = "hint";
         hint.textContent = t("Right-click files or empty space to manage them.");
         note.appendChild(hint);
-        tree.appendChild(note);
+        desired.push(note);
+        reconcileTreeContents(tree, desired);
         return;
       }
       const online = connectionState(connection) === "connected" && Boolean(connection.connected);
@@ -4242,12 +4432,18 @@
       const root = nodeFor(".");
       if (!root.loaded && !root.loading) {
         if (online) {
+          const note = document.createElement("div");
+          note.className = "tree-note";
+          note.textContent = t("Loading remote directory...");
+          desired.push(note);
+          reconcileTreeContents(tree, desired);
           void loadDirectory(".");
         } else {
           const note = document.createElement("div");
           note.className = "tree-note";
           note.textContent = t("Disconnected. Reconnect to open remote files.");
-          tree.appendChild(note);
+          desired.push(note);
+          reconcileTreeContents(tree, desired);
         }
         return;
       }
@@ -4255,89 +4451,29 @@
         const note = document.createElement("div");
         note.className = "tree-note";
         note.textContent = t("Loading remote directory...");
-        tree.appendChild(note);
+        desired.push(note);
+        reconcileTreeContents(tree, desired);
         return;
       }
       if (root.error) {
         const note = document.createElement("div");
         note.className = "tree-note";
         note.textContent = textError(root.error);
-        tree.appendChild(note);
+        desired.push(note);
+        reconcileTreeContents(tree, desired);
         return;
       }
       if (!root.entries.length) {
         const note = document.createElement("div");
         note.className = "tree-note";
         note.textContent = t("This remote folder is empty. Right-click here to create a file or folder, or upload files.");
-        tree.appendChild(note);
+        desired.push(note);
+        reconcileTreeContents(tree, desired);
         return;
       }
-      const fragment = document.createDocumentFragment();
-      appendFolder(fragment, ".", 0);
-      tree.appendChild(fragment);
+      appendFolder(desired, ".", 0, existingRows);
+      reconcileTreeContents(tree, desired);
       tree.scrollTop = scrollTop;
-    }
-
-    function appendFolder(parent, path, depth) {
-      const node = nodeFor(path);
-      for (const entry of node.entries || []) {
-        const row = document.createElement("div");
-        row.className = `tree-row${state.selectedPath === entry.path ? " selected" : ""}`;
-        row.dataset.path = entry.path;
-        row.setAttribute("role", "treeitem");
-        row.style.paddingLeft = `${6 + depth * 12}px`;
-        const twisty = document.createElement("button");
-        twisty.className = "twisty";
-        twisty.type = "button";
-        if (entry.isDirectory) {
-          twisty.appendChild(iconSvg(nodeFor(entry.path).expanded ? "chevronDown" : "chevronRight"));
-        } else {
-          twisty.classList.add("spacer");
-        }
-        twisty.disabled = !entry.isDirectory;
-        twisty.setAttribute("aria-label", entry.isDirectory ? t("Toggle folder") : "");
-        twisty.addEventListener("click", (event) => {
-          event.stopPropagation();
-          void toggleDirectory(entry.path);
-        });
-        const label = document.createElement("button");
-        label.className = "file-label";
-        label.type = "button";
-        const icon = document.createElement("span");
-        icon.className = `file-icon${entry.isDirectory ? " directory" : entry.type === "symlink" ? " symlink" : ""}`;
-        icon.appendChild(
-          iconSvg(
-            entry.isDirectory
-              ? nodeFor(entry.path).expanded
-                ? "folderOpen"
-                : "folder"
-              : entry.type === "symlink"
-                ? "link"
-                : "file",
-          ),
-        );
-        const name = document.createElement("span");
-        name.className = "file-name";
-        name.textContent = entry.name;
-        label.append(icon, name);
-        label.addEventListener("click", () => {
-          selectPath(entry.path);
-          if (entry.isDirectory) void toggleDirectory(entry.path);
-          else if (entry.type === "file") void openFile(entry.path);
-          else toast(t("Symlink selected; use the context menu to manage it"), false);
-        });
-        row.addEventListener("contextmenu", (event) => {
-          event.preventDefault();
-          event.stopPropagation();
-          selectPath(entry.path);
-          openTreeContextMenu(event.clientX, event.clientY, entry);
-        });
-        row.append(twisty, label);
-        parent.appendChild(row);
-        if (entry.isDirectory && nodeFor(entry.path).expanded) {
-          appendFolder(parent, entry.path, depth + 1);
-        }
-      }
     }
 
     async function openFile(path) {
@@ -4537,6 +4673,7 @@
           if (state.activeId !== connectionId) return;
           const node = nodeFor(path);
           node.entries = result.entries || [];
+          node.entriesSignature = directoryEntriesSignature(node.entries);
           node.loaded = true;
           node.loading = false;
           node.error = null;
@@ -4684,7 +4821,10 @@
         }
         if (Array.isArray(item.entries)) {
           const node = nodeFor(path);
+          const nextSignature = directoryEntriesSignature(item.entries);
+          if (node.loaded && node.entriesSignature === nextSignature) continue;
           node.entries = item.entries;
+          node.entriesSignature = nextSignature;
           node.loaded = true;
           node.loading = false;
           node.error = null;
@@ -7295,6 +7435,7 @@
           droppedNotifiedThrough: -1,
           localTruncated: false,
           cursor: 0,
+          pollIdleCycles: 0,
           decoder: new TextDecoder("utf-8"),
           filter: TERMINAL_ENGINE_AVAILABLE ? null : createTerminalFilter(),
           buffer: "",
@@ -7529,6 +7670,7 @@
       let nextDelay = 120;
       let shouldContinue = true;
       try {
+        const previousCursor = term.cursor;
         const result = await callTool("remote_terminal_read", {
           terminalId: term.id,
           afterSeq: term.cursor,
@@ -7618,7 +7760,19 @@
           shouldContinue = false;
           return;
         }
-        nextDelay = connState === "connected" && term.state === "connected" ? 120 : 500;
+        const hadOutput = chunks.length > 0 || term.cursor > previousCursor || metaChanged;
+        if (connState === "connected" && term.state === "connected") {
+          if (hadOutput) {
+            term.pollIdleCycles = 0;
+            nextDelay = 120;
+          } else {
+            term.pollIdleCycles = Math.min(6, Number(term.pollIdleCycles || 0) + 1);
+            nextDelay = Math.min(2000, 120 * (2 ** term.pollIdleCycles));
+          }
+        } else {
+          term.pollIdleCycles = 0;
+          nextDelay = 500;
+        }
       } catch (error) {
         if (error.code === "TERMINAL_NOT_FOUND") {
           term.state = "closed";
