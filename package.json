@@ -1,0 +1,14 @@
+{
+  "name": "remote-ssh-workbench",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Codex plugin for multi-workspace SSH/SFTP files, safe interactive authentication, PTY terminals, bounded remote commands, read-only Git, mirrors, forwarding, shared memory, remote Skills, and audit diagnostics.",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "node server/main.mjs"
+  }
+}

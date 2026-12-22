@@ -1,0 +1,40 @@
+{
+  "name": "remote-ssh-workbench",
+  "version": "1.0.0",
+  "description": "Multi-workspace SSH/SFTP files, safe authentication, offline xterm.js PTYs, commands, read-only Git, mirrors, forwarding, memory, remote Skills, and diagnostics.",
+  "author": {
+    "name": "Community"
+  },
+  "license": "MIT",
+  "keywords": [
+    "ssh",
+    "sftp",
+    "remote",
+    "workspace",
+    "multi-workspace",
+    "file-tree",
+    "terminal",
+    "pty",
+    "authentication"
+  ],
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "Remote SSH Workbench",
+    "shortDescription": "Browse, edit, terminal, and inspect remote projects over SSH.",
+    "longDescription": "Automatically scan ~/.ssh/config and manage multiple remote workspaces in one compact sidebar. Each workspace preserves its own tree, open files, drafts, terminals, Git view, service panels, and refresh state while workspaces under one connection profile share lifecycle and, when supported, transport. Connect with heartbeat, bounded auto reconnect, multi-level ProxyJump, or a controlled OpenSSH backend with strict host verification and private local prompts for password, passphrase, and keyboard-interactive/OTP. Passwords and passphrases may stay only in process memory when explicitly chosen or use an available platform credential store; OTP is never stored. Run bounded commands, use an offline bundled xterm.js SSH PTY, search with cancellable jobs, transfer large files in verified chunks, and auto-refresh loaded scope with save-conflict protection. Inspect Git read-only including authorized checkouts, manage explicit local mirrors and confirmed forwards, use opt-in shared memory and trusted remote Skills, request remote path completion, and review local redacted audit and diagnostics.",
+    "developerName": "Community",
+    "category": "Developer Tools",
+    "capabilities": [
+      "Interactive",
+      "Read",
+      "Write"
+    ],
+    "composerIcon": "./assets/icon.svg",
+    "logo": "./assets/icon.svg",
+    "brandColor": "#087F5B",
+    "defaultPrompt": [
+      "Open Remote SSH Workbench and help me edit files on my server."
+    ]
+  }
+}
