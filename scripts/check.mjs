@@ -14,6 +14,10 @@ import {
   assertToolAllowed,
   operationCapability,
 } from "../server/remote-policy.mjs";
+import {
+  registeredToolHandlerCount,
+  registeredToolHandlerNames,
+} from "../server/tool-handlers/index.mjs";
 import { TOOL_DEFINITIONS } from "../server/tools.mjs";
 import { loadWorkbenchUi } from "../server/ui-resource.mjs";
 import { VERSION } from "../server/version.mjs";
@@ -77,6 +81,9 @@ async function main() {
   const modules = (await fs.readdir(path.join(root, "server")))
     .filter((name) => name.endsWith(".mjs"))
     .map((name) => path.join(root, "server", name));
+  modules.push(...(await fs.readdir(path.join(root, "server", "tool-handlers")))
+    .filter((name) => name.endsWith(".mjs"))
+    .map((name) => path.join(root, "server", "tool-handlers", name)));
   const syntaxDirectory = await fs.mkdtemp(path.join(os.tmpdir(), "remote-ssh-check-"));
   try {
     const uiModules = [...html.matchAll(
@@ -92,7 +99,34 @@ async function main() {
 
   assert.equal(Object.isFrozen(TOOL_DEFINITIONS), true);
   assert.equal(TOOL_DEFINITIONS.length, 121);
+  assert.equal(
+    registeredToolHandlerCount(),
+    TOOL_DEFINITIONS.length,
+    "Every MCP tool must have exactly one registered handler",
+  );
+  const definedToolNames = new Set(TOOL_DEFINITIONS.map((item) => item.name));
+  const handlerNames = registeredToolHandlerNames();
+  assert.equal(
+    new Set(handlerNames).size,
+    handlerNames.length,
+    "Registered tool handler names must be unique",
+  );
+  for (const handlerName of handlerNames) {
+    assert.equal(
+      definedToolNames.has(handlerName),
+      true,
+      `Handler has no MCP tool definition: ${handlerName}`,
+    );
+  }
   assert.equal(readme.includes(`插件提供 ${TOOL_DEFINITIONS.length} 个`), true);
+  assert.ok(
+    Buffer.byteLength(JSON.stringify(TOOL_DEFINITIONS)) <= 115_000,
+    "MCP tool catalog exceeded its 115 KB serialization budget",
+  );
+  assert.ok(
+    TOOL_DEFINITIONS.reduce((total, item) => total + item.description.length, 0) <= 18_000,
+    "MCP tool descriptions exceeded their 18,000-character budget",
+  );
   const names = new Set();
   for (const definition of TOOL_DEFINITIONS) {
     assert.equal(typeof definition.name, "string");
@@ -100,6 +134,11 @@ async function main() {
     names.add(definition.name);
     assert.equal(Object.isFrozen(definition), true, `${definition.name} definition must be frozen`);
     assert.equal(Object.isFrozen(definition.inputSchema), true, `${definition.name} schema must be frozen`);
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(definition.annotations || {}, "title"),
+      false,
+      `${definition.name} must not duplicate its top-level title in annotations`,
+    );
   }
 
   assert.equal(MAX_TOOL_ARGUMENT_BYTES, 32 * 1024 * 1024);

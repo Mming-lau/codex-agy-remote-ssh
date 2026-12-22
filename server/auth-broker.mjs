@@ -88,6 +88,9 @@ export class AuthBroker {
     this.askpassHelpers = new Map();
     this.retainedAskpass = new Map();
     this.policyApprovals = new Map();
+    this.eventClients = new Set();
+    this.eventSequence = 0;
+    this.eventBroadcast = Promise.resolve();
     this.server = null;
     this.origin = "";
     this.nextId = 1;
@@ -108,6 +111,7 @@ export class AuthBroker {
   }
 
   async close() {
+    for (const client of [...this.eventClients]) this._closeEventClient(client);
     for (const request of this.pending.values()) {
       request.cancel(new RemoteError("CANCELLED", "Authentication was cancelled"));
     }
@@ -183,11 +187,13 @@ export class AuthBroker {
         clearTimeout(timer);
         signal?.removeEventListener?.("abort", onAbort);
         this.pending.delete(id);
+        this._queuePendingBroadcast();
         reject(error);
       };
       entry.cancel = cancel;
       signal?.addEventListener?.("abort", onAbort, { once: true });
       this.pending.set(id, entry);
+      this._queuePendingBroadcast();
       void this.audit?.record("ssh.auth_prompt", {
         connectionId: publicRequest.connectionId,
         hopIndex: publicRequest.hopIndex,
@@ -201,6 +207,47 @@ export class AuthBroker {
     return [...this.pending.values()]
       .filter((entry) => !entry.settled)
       .map((entry) => entry.publicRequest);
+  }
+
+  _closeEventClient(client) {
+    if (!this.eventClients.delete(client)) return;
+    if (client.keepAlive) clearInterval(client.keepAlive);
+    client.keepAlive = null;
+    try {
+      client.response.end();
+    } catch {
+      // The browser may already have closed the event stream.
+    }
+  }
+
+  _writeEvent(client, payload) {
+    if (!this.eventClients.has(client) || client.response.writableEnded) {
+      this._closeEventClient(client);
+      return;
+    }
+    try {
+      client.response.write(`event: pending\nid: ${payload.sequence}\ndata: ${JSON.stringify(payload)}\n\n`);
+    } catch {
+      this._closeEventClient(client);
+    }
+  }
+
+  _queuePendingBroadcast() {
+    if (!this.eventClients.size) return this.eventBroadcast;
+    const broadcast = this.eventBroadcast.then(async () => {
+      if (!this.eventClients.size) return;
+      const credentialStore = this.credentialStore
+        ? await this.credentialStore.describe()
+        : { available: false, provider: "unavailable", persistent: false };
+      const payload = {
+        sequence: ++this.eventSequence,
+        requests: this.listPending(),
+        credentialStore,
+      };
+      for (const client of [...this.eventClients]) this._writeEvent(client, payload);
+    });
+    this.eventBroadcast = broadcast.catch(() => {});
+    return this.eventBroadcast;
   }
 
   _prunePolicyApprovals(now = Date.now()) {
@@ -533,6 +580,26 @@ export class AuthBroker {
         this._send(response, 200, { requests: this.listPending(), credentialStore });
         return;
       }
+      if (request.method === "GET" && request.url === "/events") {
+        response.statusCode = 200;
+        response.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+        response.setHeader("Connection", "keep-alive");
+        response.setHeader("X-Accel-Buffering", "no");
+        response.flushHeaders?.();
+        const client = { response, keepAlive: null };
+        this.eventClients.add(client);
+        response.once("close", () => this._closeEventClient(client));
+        client.keepAlive = setInterval(() => {
+          if (response.writableEnded) {
+            this._closeEventClient(client);
+            return;
+          }
+          response.write(": keep-alive\n\n");
+        }, 15_000);
+        client.keepAlive.unref?.();
+        await this._queuePendingBroadcast();
+        return;
+      }
       if (request.method === "POST" && request.url === "/respond") {
         const body = await this._json(request);
         const entry = this.pending.get(body.requestId);
@@ -553,6 +620,7 @@ export class AuthBroker {
         entry.settled = true;
         clearTimeout(entry.timer);
         this.pending.delete(entry.publicRequest.id);
+        this._queuePendingBroadcast();
         let persisted = false;
         let persistError = null;
         if (

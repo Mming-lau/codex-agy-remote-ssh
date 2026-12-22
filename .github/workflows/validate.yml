@@ -3,13 +3,20 @@ name: Validate
 on:
   push:
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
   validate:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - windows-latest
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -17,3 +24,27 @@ jobs:
           node-version: "22"
       - name: Validate repository contracts
         run: node scripts/check.mjs
+
+  integration-tests:
+    if: ${{ vars.REMOTE_SSH_TESTS_REPOSITORY != '' }}
+    runs-on: windows-latest
+    steps:
+      - name: Check out plugin
+        uses: actions/checkout@v4
+        with:
+          path: codex_remote_ssh
+      - name: Check out test suite
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ vars.REMOTE_SSH_TESTS_REPOSITORY }}
+          token: ${{ secrets.REMOTE_SSH_TESTS_TOKEN || github.token }}
+          path: codex_remote_ssh_tests
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Validate plugin contracts
+        working-directory: codex_remote_ssh
+        run: node scripts/check.mjs
+      - name: Run full plugin tests
+        working-directory: codex_remote_ssh_tests
+        run: node --import ./tests/support/source-alias-preload.mjs --test --test-concurrency=1 tests/*.test.mjs

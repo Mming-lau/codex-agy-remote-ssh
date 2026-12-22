@@ -2810,6 +2810,10 @@
     let authPollIdleCycles = 0;
     let authHasPending = false;
     let authCredentialStore = { available: false, provider: "unavailable", persistent: false };
+    let authEventAbort = null;
+    let authEventRetryTimer = null;
+    let authEventFailures = 0;
+    let authEventSequence = 0;
 
     function authChannel() {
       const channel = window.__REMOTE_AUTH_CHANNEL__;
@@ -2912,37 +2916,41 @@
       }
     }
 
+    function applyAuthSnapshot(data, { fromStream = false } = {}) {
+      if (!data || typeof data !== "object") return;
+      if (fromStream && Number.isInteger(data.sequence)) {
+        if (data.sequence <= authEventSequence) return;
+        authEventSequence = data.sequence;
+      }
+      const requests = Array.isArray(data.requests) ? data.requests : [];
+      authHasPending = requests.length > 0;
+      authCredentialStore = data.credentialStore || {
+        available: false,
+        provider: "unavailable",
+        persistent: false,
+      };
+      if (authRequestActive && !requests.some((request) => request.id === authRequestActive)) {
+        authRequestActive = null;
+        finishModal(null);
+        clearAuthInputs();
+      }
+      if (!authRequestActive && !modalResolver && requests[0]) {
+        void showAuthRequest(requests[0]);
+      }
+    }
+
     async function pollAuthRequests() {
-      if (authPollInFlight || document.visibilityState === "hidden" || !authChannel()) return;
+      if (authPollInFlight || authEventAbort || document.visibilityState === "hidden" || !authChannel()) return;
       authPollInFlight = true;
       try {
-        if (authRequestActive) {
-          const current = authChannel() ? await authChannelRequest("/pending") : null;
-          authHasPending = Boolean(current?.requests?.length);
-          if (current && !current.requests.some((request) => request.id === authRequestActive)) {
-            authRequestActive = null;
-            finishModal(null);
-            clearAuthInputs();
-          }
-        }
-        if (!authRequestActive && !modalResolver) {
-          const data = await authChannelRequest("/pending");
-          authHasPending = Boolean(data?.requests?.length);
-          authCredentialStore = data?.credentialStore || {
-            available: false,
-            provider: "unavailable",
-            persistent: false,
-          };
-          const next = data?.requests?.[0];
-          if (next) void showAuthRequest(next);
-        }
+        applyAuthSnapshot(await authChannelRequest("/pending"));
       } catch {
-        // Authentication prompts are retried on the next poll.
+        // The legacy polling fallback retries on the next tick.
       } finally {
         authPollInFlight = false;
         if (authPollTimer) clearTimeout(authPollTimer);
         authPollTimer = null;
-        if (document.visibilityState !== "hidden") {
+        if (document.visibilityState !== "hidden" && !authEventAbort) {
           if (authRequestActive || authHasPending) {
             authPollIdleCycles = 0;
             authPollTimer = setTimeout(pollAuthRequests, 150);
@@ -2954,33 +2962,124 @@
       }
     }
 
+    function processAuthEventFrame(frame) {
+      const data = [];
+      for (const line of frame.split(/\r?\n/u)) {
+        if (line.startsWith("data:")) data.push(line.slice(5).trimStart());
+      }
+      if (!data.length) return;
+      try {
+        applyAuthSnapshot(JSON.parse(data.join("\n")), { fromStream: true });
+      } catch {
+        // Ignore malformed events and keep the connection alive.
+      }
+    }
+
+    function scheduleAuthEventReconnect() {
+      if (document.visibilityState === "hidden" || !authChannel() || authEventRetryTimer) return;
+      authEventFailures = Math.min(5, authEventFailures + 1);
+      authEventRetryTimer = setTimeout(() => {
+        authEventRetryTimer = null;
+        void connectAuthEvents();
+      }, Math.min(5000, 500 * (2 ** (authEventFailures - 1))));
+    }
+
+    async function connectAuthEvents() {
+      if (document.visibilityState === "hidden" || !authChannel() || authEventAbort) return;
+      const channel = authChannel();
+      const controller = new AbortController();
+      authEventAbort = controller;
+      let unsupported = false;
+      try {
+        const response = await fetch(`${channel.endpoint}/events`, {
+          method: "GET",
+          headers: {
+            Authorization: `Bearer ${channel.token}`,
+            Accept: "text/event-stream",
+          },
+          cache: "no-store",
+          signal: controller.signal,
+        });
+        const contentType = response.headers?.get?.("Content-Type") || "";
+        if (
+          [404, 405].includes(response.status) ||
+          (response.ok && (!contentType.includes("text/event-stream") || !response.body))
+        ) {
+          unsupported = true;
+          throw new Error("Authentication event stream is unavailable");
+        }
+        if (!response.ok) throw new Error("Authentication channel request failed");
+        authEventFailures = 0;
+        if (authPollTimer) clearTimeout(authPollTimer);
+        authPollTimer = null;
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          let match = /\r?\n\r?\n/u.exec(buffer);
+          while (match) {
+            processAuthEventFrame(buffer.slice(0, match.index));
+            buffer = buffer.slice(match.index + match[0].length);
+            match = /\r?\n\r?\n/u.exec(buffer);
+          }
+        }
+        throw new Error("Authentication event stream closed");
+      } catch (error) {
+        if (controller.signal.aborted) return;
+        if (unsupported) {
+          authPollIdleCycles = 0;
+          if (!authPollTimer) authPollTimer = setTimeout(pollAuthRequests, 120);
+          return;
+        }
+        scheduleAuthEventReconnect();
+      } finally {
+        if (authEventAbort === controller) authEventAbort = null;
+      }
+    }
+
+    function stopAuthTransport() {
+      if (authEventAbort) {
+        const controller = authEventAbort;
+        authEventAbort = null;
+        controller.abort();
+      }
+      if (authEventRetryTimer) {
+        clearTimeout(authEventRetryTimer);
+        authEventRetryTimer = null;
+      }
+      if (authPollTimer) {
+        clearTimeout(authPollTimer);
+        authPollTimer = null;
+      }
+    }
+
+    function startAuthTransport() {
+      if (document.visibilityState === "hidden" || !authChannel()) return;
+      authEventFailures = 0;
+      void connectAuthEvents();
+    }
+
     document.addEventListener("visibilitychange", () => {
       if (document.visibilityState === "hidden") {
         const requestId = authRequestActive;
         authRequestActive = null;
         if (modalResolver) finishModal(null);
         clearAuthInputs();
-        if (authPollTimer) {
-          clearTimeout(authPollTimer);
-          authPollTimer = null;
-        }
+        stopAuthTransport();
         void cancelAuthRequest(requestId);
         return;
       }
-      if (authChannel() && !authPollTimer) {
-        authPollIdleCycles = 0;
-        authPollTimer = setTimeout(pollAuthRequests, 120);
-      }
+      if (authChannel()) startAuthTransport();
     });
 
     window.addEventListener("pagehide", () => {
       const requestId = authRequestActive;
       authRequestActive = null;
       clearAuthInputs();
-      if (authPollTimer) {
-        clearTimeout(authPollTimer);
-        authPollTimer = null;
-      }
+      stopAuthTransport();
       void cancelAuthRequest(requestId, { keepalive: true });
     });
 
@@ -7675,6 +7774,7 @@
           terminalId: term.id,
           afterSeq: term.cursor,
           maxBytes: 65536,
+          waitMs: 20000,
         });
         if (state.terminals.get(term.id) !== term) {
           shouldContinue = false;
@@ -7764,7 +7864,7 @@
         if (connState === "connected" && term.state === "connected") {
           if (hadOutput) {
             term.pollIdleCycles = 0;
-            nextDelay = 120;
+            nextDelay = 25;
           } else {
             term.pollIdleCycles = Math.min(6, Number(term.pollIdleCycles || 0) + 1);
             nextDelay = Math.min(2000, 120 * (2 ** term.pollIdleCycles));
@@ -9619,7 +9719,7 @@
       }
     });
     window.addEventListener("pagehide", disposeAllTerminalInstances);
-    if (authChannel()) authPollTimer = setTimeout(pollAuthRequests, 300);
+    if (authChannel()) startAuthTransport();
 
     async function boot() {
       try {

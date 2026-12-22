@@ -2054,6 +2054,7 @@ export class RemoteManager {
       terminal.session = null;
       terminal.state = state;
       terminal.error = error;
+      this._notifyTerminal(terminal);
     }
   }
 
@@ -4471,6 +4472,41 @@ export class RemoteManager {
       terminal.chunks = terminal.chunks.slice(terminal.chunkHead);
       terminal.chunkHead = 0;
     }
+    this._notifyTerminal(terminal);
+  }
+
+  _notifyTerminal(terminal) {
+    for (const waiter of [...(terminal.waiters || [])]) waiter.resolve();
+  }
+
+  _waitForTerminalActivity(terminal, waitMs, signal) {
+    if (!terminal.waiters) terminal.waiters = new Set();
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      let timer = null;
+      const finish = (error) => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        signal?.removeEventListener?.("abort", onAbort);
+        terminal.waiters.delete(waiter);
+        if (error) reject(error);
+        else resolve();
+      };
+      const onAbort = () => finish(new RemoteError("CANCELLED", "Terminal read was cancelled"));
+      const waiter = {
+        resolve: () => finish(null),
+        reject: (error) => finish(error),
+      };
+      terminal.waiters.add(waiter);
+      if (signal?.aborted) {
+        onAbort();
+        return;
+      }
+      signal?.addEventListener?.("abort", onAbort, { once: true });
+      timer = setTimeout(() => finish(null), waitMs);
+      timer.unref?.();
+    });
   }
 
   _terminalView(terminal) {
@@ -4558,6 +4594,7 @@ export class RemoteManager {
     terminal.streamEpoch = (terminal.streamEpoch || 0) + 1;
     terminal.state = "connected";
     terminal.error = null;
+    this._notifyTerminal(terminal);
     const appendOutput = (chunk) => this._appendTerminalOutput(terminal, chunk);
     let probeCleanup = null;
     if (
@@ -4628,6 +4665,7 @@ export class RemoteManager {
       terminal.state = this.sessions.get(terminal.connectionId) === transport
         ? "disconnected"
         : "reconnecting";
+      this._notifyTerminal(terminal);
     });
     stream.on("close", (code, signal) => {
       probeCleanup?.();
@@ -4639,6 +4677,7 @@ export class RemoteManager {
         terminal.state = "closed";
         terminal.exitCode = Number.isInteger(code) ? code : null;
         terminal.exitSignal = signal || null;
+        this._notifyTerminal(terminal);
       }, 0);
     });
     if (stream.writable) {
@@ -4658,6 +4697,7 @@ export class RemoteManager {
     );
     for (const terminal of pending) {
       terminal.state = "reconnecting";
+      this._notifyTerminal(terminal);
       try {
         const { session: scoped } = await this._workspaceContext(terminal.workspaceId, session);
         await this._openTerminalShell(terminal, scoped);
@@ -4667,6 +4707,7 @@ export class RemoteManager {
         terminal.session = null;
         terminal.state = "disconnected";
         terminal.error = String(error?.message || error).slice(0, 500);
+        this._notifyTerminal(terminal);
       }
     }
   }
@@ -4738,6 +4779,7 @@ export class RemoteManager {
       error: null,
       exitCode: null,
       exitSignal: null,
+      waiters: new Set(),
       createdAt: new Date().toISOString(),
     };
     this.terminals.set(id, terminal);
@@ -4759,50 +4801,66 @@ export class RemoteManager {
     }
   }
 
-  async readTerminal(terminalId, { afterSeq = 0, maxBytes = 131072 } = {}) {
+  async readTerminal(
+    terminalId,
+    { afterSeq = 0, maxBytes = 131072, waitMs = 0, signal } = {},
+  ) {
     const terminal = this.terminals.get(terminalId);
     if (!terminal) throw new RemoteError("TERMINAL_NOT_FOUND", "Remote terminal was not found");
     const cursor = Number.isInteger(Number(afterSeq)) && Number(afterSeq) >= 0
       ? Number(afterSeq)
       : 0;
-    if (cursor >= terminal.nextSeq) {
+    const limit = Math.max(1024, Math.min(1024 * 1024, Number(maxBytes) || 131072));
+    const readNow = () => {
+      if (cursor >= terminal.nextSeq) {
+        return {
+          ...this._terminalView(terminal),
+          chunks: [],
+          nextSeq: cursor,
+          dropped: false,
+          droppedThrough: terminal.droppedThrough,
+          hasMore: false,
+        };
+      }
+      const selected = [];
+      let selectedBytes = 0;
+      let nextSeq = cursor;
+      let hasMore = false;
+      for (let index = terminal.chunkHead; index < terminal.chunks.length; index += 1) {
+        const item = terminal.chunks[index];
+        if (item.seq <= cursor) continue;
+        if (selectedBytes >= limit || selectedBytes + item.data.length > limit && selected.length) {
+          hasMore = true;
+          break;
+        }
+        selected.push({
+          seq: item.seq,
+          epoch: item.epoch || 0,
+          data: item.data.toString("base64"),
+        });
+        selectedBytes += item.data.length;
+        nextSeq = item.seq;
+      }
       return {
         ...this._terminalView(terminal),
-        chunks: [],
-        nextSeq: cursor,
-        dropped: false,
+        chunks: selected,
+        nextSeq,
+        dropped: cursor < terminal.droppedThrough,
         droppedThrough: terminal.droppedThrough,
-        hasMore: false,
+        hasMore,
       };
-    }
-    const limit = Math.max(1024, Math.min(1024 * 1024, Number(maxBytes) || 131072));
-    const selected = [];
-    let selectedBytes = 0;
-    let nextSeq = cursor;
-    let hasMore = false;
-    for (let index = terminal.chunkHead; index < terminal.chunks.length; index += 1) {
-      const item = terminal.chunks[index];
-      if (item.seq <= cursor) continue;
-      if (selectedBytes >= limit || selectedBytes + item.data.length > limit && selected.length) {
-        hasMore = true;
-        break;
-      }
-      selected.push({
-        seq: item.seq,
-        epoch: item.epoch || 0,
-        data: item.data.toString("base64"),
-      });
-      selectedBytes += item.data.length;
-      nextSeq = item.seq;
-    }
-    return {
-      ...this._terminalView(terminal),
-      chunks: selected,
-      nextSeq,
-      dropped: cursor < terminal.droppedThrough,
-      droppedThrough: terminal.droppedThrough,
-      hasMore,
     };
+    const boundedWait = Math.max(0, Math.min(30_000, Math.floor(Number(waitMs) || 0)));
+    if (signal?.aborted) {
+      throw new RemoteError("CANCELLED", "Terminal read was cancelled");
+    }
+    const first = readNow();
+    if (first.chunks.length || boundedWait === 0 || terminal.state !== "connected") return first;
+    await this._waitForTerminalActivity(terminal, boundedWait, signal);
+    if (this.terminals.get(terminalId) !== terminal) {
+      throw new RemoteError("TERMINAL_NOT_FOUND", "Remote terminal was not found");
+    }
+    return readNow();
   }
 
   async listTerminals(targetId) {
@@ -4907,6 +4965,7 @@ export class RemoteManager {
     }
     terminal.cols = width;
     terminal.rows = height;
+    this._notifyTerminal(terminal);
     return this._terminalView(terminal);
   }
 
@@ -4915,6 +4974,7 @@ export class RemoteManager {
     if (!terminal) {
       return { terminalId, closed: false };
     }
+    this._notifyTerminal(terminal);
     this.terminals.delete(terminalId);
     const stream = terminal.stream;
     terminal.stream = null;

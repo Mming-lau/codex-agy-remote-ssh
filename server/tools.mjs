@@ -1,5 +1,4 @@
 import { RemoteError, errorResult } from "./errors.mjs";
-import { createHash } from "node:crypto";
 import { UI_TOOL_META } from "./ui-resource.mjs";
 import { listSshConfigAliases, scanSshConfigAliases } from "./ssh-config.mjs";
 import { GitService } from "./git.mjs";
@@ -19,21 +18,22 @@ import { RemoteResourceService } from "./remote-resources.mjs";
 import { LspService } from "./lsp.mjs";
 import { RemoteEnvironmentService } from "./environment-info.mjs";
 import { RemoteInspectionService } from "./remote-inspection.mjs";
-import { assertToolAllowed, describePolicy, normalizePolicyMode } from "./remote-policy.mjs";
 import { validateToolInput } from "./input-validation.mjs";
+import { ToolRequestContext } from "./request-context.mjs";
+import { findToolHandler } from "./tool-handlers/index.mjs";
 
 const idProp = {
   type: "string",
   minLength: 1,
   maxLength: 64,
-  description: "Connection id returned by remote_list_connections.",
+  description: "Connection id.",
 };
 
 const pathProp = {
   type: "string",
   minLength: 1,
   maxLength: 4096,
-  description: "Path relative to the remote workspace root.",
+  description: "Workspace-relative path.",
 };
 
 function objectSchema(properties, required) {
@@ -77,7 +77,7 @@ TOOL_DEFINITIONS.push({
   name: "remote_write_file",
   title: "Write remote file",
   description:
-    "Create or replace a remote file with an atomic same-directory replacement. Text uses the requested encoding (UTF-8 by default, GBK and other bundled iconv-lite encodings supported), while base64 writes verified bytes. Missing parent directories are created by default. Pass expectedRevision to prevent concurrent changes, or null to require a new file. Writes are restricted to the workspace root.",
+    "Atomically create or replace a workspace file from bundled-encoding text or verified base64 bytes. Creates parents by default. expectedRevision guards concurrency; null requires a new file.",
   inputSchema: objectSchema(
     {
       connectionId: idProp,
@@ -108,7 +108,7 @@ TOOL_DEFINITIONS.push({
   name: "remote_edit",
   title: "Edit remote text file",
   description:
-    "Apply an atomic literal text replacement to an existing remote file under the workspace write lock, using UTF-8 or a requested bundled encoding. Accepts oldText/old/old_string and newText/new/new_string; file_path is accepted as an alias for path. By default the old text must match exactly once; count replaces the first N occurrences and replaceAll replaces all occurrences. Pass expectedRevision to protect concurrent changes. The operation never adds or normalizes line endings.",
+    "Atomically replace literal text in an existing workspace file using UTF-8 or a bundled encoding. Defaults to one exact match; supports count, replaceAll, parameter aliases, and expectedRevision. Never normalizes line endings.",
   inputSchema: objectSchema(
     {
       connectionId: idProp,
@@ -146,7 +146,7 @@ TOOL_DEFINITIONS.push({
   name: "remote_append",
   title: "Append to remote text file",
   description:
-    "Append an atomic literal string in the requested bundled text encoding without adding a newline or changing BOM/line endings. Creates a missing file and its parent directories by default; set createIfMissing=false to require an existing file. Pass expectedRevision to protect concurrent changes.",
+    "Atomically append encoded text without adding a newline or changing BOM/line endings. Creates missing parents by default; expectedRevision guards concurrency.",
   inputSchema: objectSchema(
     {
       connectionId: idProp,
@@ -294,7 +294,7 @@ TOOL_DEFINITIONS.push({
   name: "remote_search_start",
   title: "Start background remote search",
   description:
-    "Start a cancellable, bounded remote name/content search as a background job with literal or regular-expression matching, basename globs, and context lines. The job is bound to the explicit workspace and reports progress, partial results, ignored-entry counts, pagination, cancellation, and retry state.",
+    "Start cancellable bounded background name/content search with literal or regex matching, glob, and context. Reports progress, partial results, pagination, cancellation, and retry state.",
   inputSchema: objectSchema({
     connectionId: idProp,
     query: { type: "string", minLength: 1, maxLength: 200 },
@@ -602,7 +602,7 @@ TOOL_DEFINITIONS.push({
 TOOL_DEFINITIONS.push({
   name: "remote_read_file",
   title: "Read remote file",
-  description: "Read a remote text or binary file with a size limit and SHA-256 revision. Text can use UTF-8, GBK, Big5, UTF-16, and other bundled iconv-lite labels; base64 returns raw bytes. Optional 1-based startLine/endLine/maxLines paging works for text encodings.",
+  description: "Read a size-bounded workspace file with SHA-256 revision. Supports bundled text encodings with optional 1-based line paging, or base64 raw bytes.",
   inputSchema: objectSchema(
     {
       connectionId: idProp,
@@ -656,7 +656,7 @@ TOOL_DEFINITIONS.push({
   name: "remote_exec",
   title: "Execute remote command",
   description:
-    "Execute a command on the SSH server in the bound workspace by default. Returns the real exit code, bounded stdout/stderr tails, duration, timeout/cancel state, and failure reason. Use shell mode for a shell command or argv mode for an executable plus arguments. Set pty=true to allocate a real one-shot remote PTY.",
+    "Run a bounded SSH command in the bound workspace in shell or argv mode. Returns real exit code, output tails, duration, and timeout/cancel state. pty=true allocates a one-shot PTY.",
   inputSchema: objectSchema(
     {
       connectionId: idProp,
@@ -1004,12 +1004,13 @@ TOOL_DEFINITIONS.push({
 TOOL_DEFINITIONS.push({
   name: "remote_terminal_read",
   title: "Read remote terminal output",
-  description: "Read incremental PTY output after a sequence cursor without blocking or replaying input.",
+  description: "Read incremental PTY output after a sequence cursor; optionally wait up to waitMs for output or a state change.",
   inputSchema: objectSchema(
     {
       terminalId: terminalIdProp,
       afterSeq: { type: "integer", minimum: 0, default: 0 },
       maxBytes: { type: "integer", minimum: 1024, maximum: 1048576, default: 131072 },
+      waitMs: { type: "integer", minimum: 0, maximum: 30000, default: 0 },
     },
     ["terminalId"],
   ),
@@ -1082,7 +1083,7 @@ TOOL_DEFINITIONS.push({
   name: "remote_git_status",
   title: "Read remote Git status",
   description:
-    "Read the active remote workspace Git repository branch, HEAD, staged, unstaged, untracked, conflicted, submodule, and mode-change entries. This tool is read-only and disables optional index locks, external diff, textconv, pager, fsmonitor, and lazy fetches.",
+    "Read branch, HEAD, and staged/unstaged/untracked/conflict/submodule/mode entries. Read-only; disables locks, external diff, textconv, pager, fsmonitor, and lazy fetches.",
   inputSchema: objectSchema(
     {
       connectionId: idProp,
@@ -1099,7 +1100,7 @@ TOOL_DEFINITIONS.push({
   name: "remote_git_diff",
   title: "Read remote Git diff",
   description:
-    "Read the worktree-versus-index or staged diff for the active remote workspace. Pass an optional relative file path for a single file. Results include parsed hunks with source line numbers, renames, binary and mode-change markers, large-output truncation flags, and real execution status.",
+    "Read a worktree-versus-index or staged diff, optionally for one path. Reports parsed hunks, source lines, renames, binary/mode markers, truncation, and real status.",
   inputSchema: objectSchema(
     {
       connectionId: idProp,
@@ -1118,7 +1119,7 @@ TOOL_DEFINITIONS.push({
   name: "remote_git_log",
   title: "Read remote Git history",
   description:
-    "Read bounded commit history from the active remote workspace with parent hashes, refs, author, date, subject, and Git's compact graph prefix. Use skip (0-10000) to paginate; results report hasMore and nextSkip. This tool never fetches or changes refs.",
+    "Read bounded commit history with graph, refs, author, date, and subject. Use skip to paginate; reports hasMore and nextSkip. Never fetches or changes refs.",
   inputSchema: objectSchema(
     {
       connectionId: idProp,
@@ -1154,7 +1155,7 @@ TOOL_DEFINITIONS.push({
   name: "remote_git_checkouts",
   title: "Inspect remote Git checkouts",
   description:
-    "List Git worktrees for the selected repository and other explicitly saved remote workspaces on the same SSH connection. Only checkouts inside an authorized saved workspace can be queried; selecting one for Git reads does not change the active file workspace or tabs.",
+    "List authorized Git worktrees and checkouts on the same connection. Selecting one changes only Git queries, never the active file workspace or tabs.",
   inputSchema: objectSchema({
     connectionId: idProp,
     checkoutPath: { type: "string", maxLength: 4096 },
@@ -1277,7 +1278,7 @@ TOOL_DEFINITIONS.push({
   name: "remote_forward_start",
   title: "Start SSH port forward",
   description:
-    "Start one SSH local (-L) or reverse (-R) TCP forward for the bound workspace. Both directions default to loopback. Reverse listeners and non-loopback bind addresses require explicit confirm=true. Model-originated public listeners are rejected without that intent.",
+    "Start a loopback-by-default SSH local or reverse TCP forward. Reverse or non-loopback listeners require explicit confirm=true.",
   inputSchema: objectSchema({
     connectionId: idProp,
     direction: { type: "string", enum: ["local", "reverse"], default: "local" },
@@ -1668,7 +1669,7 @@ TOOL_DEFINITIONS.push({
 TOOL_DEFINITIONS.push({
   name: "remote_set_policy",
   title: "Set remote session policy",
-  description: "Change the effective policy for one remote workspace after the user explicitly confirms it in the sidebar. A model-supplied confirmation is insufficient: approvalToken must be the fresh one-time token issued by that sidebar control for this exact workspace and mode. Read-only rejects arbitrary commands and remote mutations; workspace-write is not an OS sandbox; danger-full-access acknowledges unrestricted SSH-account access.",
+  description: "Set a workspace policy after sidebar confirmation using its fresh one-time approvalToken for that exact workspace and mode. confirm alone is insufficient. Read-only blocks mutation; danger-full-access grants SSH-account access.",
   inputSchema: objectSchema({
     connectionId: idProp,
     policyMode: {
@@ -1756,7 +1757,7 @@ TOOL_DEFINITIONS.push({
   name: "remote_copy_path",
   title: "Copy remote file or directory",
   description:
-    "Copy a remote file or directory inside the active workspace. Files are streamed to a same-directory temporary file and atomically renamed. Overwriting requires confirm=true and expectedTargetRevision; directories require recursive=true, do not overwrite, reject symlinks unless skipSymlinks=true, and enforce entry, depth, and byte limits.",
+    "Copy a workspace file or directory. Files use atomic temp-and-rename; overwrites require confirm and expectedTargetRevision. Directories require recursive and reject symlinks unless skipSymlinks.",
   inputSchema: objectSchema({
     connectionId: idProp,
     source: copyPathProp,
@@ -1784,7 +1785,7 @@ TOOL_DEFINITIONS.push({
   name: "remote_edit_batch",
   title: "Apply atomic batch edits to remote file",
   description:
-    "Apply up to 64 ordered literal replacements to one existing remote text file, writing only once at the end. Each oldText must match exactly once unless count or replaceAll is set. Any no-match, ambiguity, size-limit, cancellation, or revision-conflict failure leaves the remote file unchanged. Pass expectedRevision to protect concurrent edits.",
+    "Atomically apply 1-64 ordered literal replacements to one text file. Each edit defaults to one exact match; any failure leaves the file unchanged. Supports expectedRevision.",
   inputSchema: objectSchema({
     connectionId: idProp,
     path: pathProp,
@@ -1852,7 +1853,7 @@ TOOL_DEFINITIONS.push({
   name: "remote_git_compare",
   title: "Compare two Git commits",
   description:
-    "Return a bounded read-only unified diff between two resolved commits, optionally limited to one workspace path. Uses --no-ext-diff and --no-textconv, marks binary/renamed/mode/submodule changes, and reports truncation.",
+    "Read a bounded unified diff between two commits, optionally for one path. Marks binary, rename, mode, and submodule changes; disables external diff and textconv.",
   inputSchema: objectSchema({
     connectionId: idProp,
     from: { type: "string", minLength: 1, maxLength: 200 },
@@ -1963,8 +1964,7 @@ const workspaceIdProp = {
   type: "string",
   minLength: 1,
   maxLength: 64,
-  description:
-    "Explicit workspace id from remote_list_workspaces. It may be used instead of connectionId; if both are supplied they must identify the same workspace profile.",
+  description: "Workspace id; may replace connectionId.",
 };
 
 for (const definition of TOOL_DEFINITIONS) {
@@ -2155,6 +2155,7 @@ for (const definition of TOOL_DEFINITIONS) {
   if (toolNames.has(definition.name)) {
     throw new Error(`Duplicate tool definition: ${definition.name}`);
   }
+  if (definition.annotations) delete definition.annotations.title;
   toolNames.add(definition.name);
   freezeSchema(definition);
 }
@@ -2308,1147 +2309,16 @@ export class WorkbenchTools {
   }
 
   async _dispatch(name, input, context) {
-    const targetId = await this._resolveTarget(name, input);
-    let policyMode = null;
-    if (targetId) {
-      policyMode = typeof this.store.getWorkspacePolicy === "function"
-        ? await this.store.getWorkspacePolicy(targetId)
-        : "workspace-write";
-      assertToolAllowed(policyMode, name);
-    }
-    if (name === "remote_open_workbench") {
-      return {
-        opened: true,
-        connectionId: input.connectionId || null,
-        path: input.path || null,
-      };
-    }
-    if (name === "remote_list_connections") {
-      return this.manager.listConnections();
-    }
-    if (name === "remote_list_workspaces") {
-      return this.manager.listWorkspaces();
-    }
-    if (name === "remote_add_workspace") {
-      const workspace = await this.store.addWorkspace(input);
-      return { workspace, created: !workspace.existing };
-    }
-    if (name === "remote_remove_workspace") {
-      requireConfirm(input);
-      return this.store.removeWorkspace(input.workspaceId);
-    }
-    if (name === "remote_close_workspace") {
-      requireConfirm(input);
-      this.execJobs.abortWorkspace(input.workspaceId);
-      await this.lsp.closeWorkspace(input.workspaceId);
-      await this.forwards.closeWorkspace(input.workspaceId);
-      this.mirrors.watchStop(input.workspaceId);
-      for (const job of [...this.searchJobs.jobs.values()]) {
-        if (job.workspaceId === input.workspaceId) this.searchJobs.cancel(job.id);
-      }
-      for (const transfer of [...this.transfers.jobs.values()]) {
-        if (transfer.workspaceId === input.workspaceId && transfer.state === "active") {
-          await this.transfers.cancel(transfer.id).catch(() => {});
-        }
-      }
-      return this.manager.closeWorkspace(input.workspaceId);
-    }
-    if (name === "remote_add_connection") {
-      return { connection: await this.store.addConnection(input), created: true };
-    }
-    if (name === "remote_update_connection") {
-      await this.store.getConnection(input.connectionId);
-      await this.manager.disconnect(input.connectionId);
-      const connection = await this.store.updateConnection(input.connectionId, input);
-      return { connection, updated: true };
-    }
-    if (name === "remote_remove_connection") {
-      requireConfirm(input);
-      await this.store.getConnection(input.connectionId);
-      await this.manager.disconnect(input.connectionId);
-      return this.store.removeConnection(input.connectionId);
-    }
-    if (name === "remote_clear_saved_credentials") {
-      requireConfirm(input);
-      await this.store.getConnection(input.connectionId);
-      const result = await this.manager.clearSavedCredentials(input.connectionId);
-      await this.audit.record("credential.clear", {
-        connectionId: input.connectionId,
-        removed: Number(result?.removed || 0),
-      });
-      return {
-        connectionId: input.connectionId,
-        cleared: true,
-        removed: Number(result?.removed || 0),
-      };
-    }
-    if (name === "remote_list_ssh_config") {
-      try {
-        const scanned = await this.sshAliases();
-        const result = Array.isArray(scanned)
-          ? {
-              aliases: [...scanned],
-              truncated: false,
-              reasons: [],
-              fingerprint: createHash("sha256").update(JSON.stringify(scanned)).digest("hex"),
-            }
-          : {
-              ...scanned,
-              aliases: Array.isArray(scanned?.aliases) ? [...scanned.aliases] : [],
-            };
-        if (!result.fingerprint) {
-          result.fingerprint = createHash("sha256").update(JSON.stringify(result.aliases)).digest("hex");
-        }
-        const previous = this.sshConfigCache;
-        result.changed = Boolean(previous && previous.fingerprint !== result.fingerprint);
-        result.unchanged = Boolean(previous && !result.changed);
-        this.sshConfigCache = {
-          ...result,
-          refreshedAt: new Date().toISOString(),
-        };
-        return result;
-      } catch (error) {
-        if (!this.sshConfigCache) throw error;
-        return {
-          ...this.sshConfigCache,
-          stale: true,
-          changed: false,
-          unchanged: true,
-          refreshError: {
-            code: error?.code || "SSH_CONFIG_FAILED",
-            message: error?.message || "Failed to rescan SSH config; keeping the last known hosts",
-          },
-        };
-      }
-    }
-    if (name === "remote_inspect_ssh_config") {
-      return this.manager.inspectSshAlias(input.alias);
-    }
-    if (name === "remote_connect") {
-      return this.manager.connect(targetId);
-    }
-    if (name === "remote_disconnect") {
-      return this.manager.disconnect(targetId);
-    }
-    if (name === "remote_connection_status") {
-      return this.manager.connectionStatus(targetId);
-    }
-    if (name === "remote_reconnect") {
-      return this.manager.reconnect(targetId);
-    }
-    if (name === "remote_cancel_reconnect") {
-      return this.manager.cancelReconnect(targetId);
-    }
-    if (name === "remote_trust_host_key") {
-      requireConfirm(input);
-      const trusted = await this.manager.trustHostKey(targetId, input.fingerprint, {
-        hopIndex: input.hopIndex,
-        publicKey: input.publicKey,
-        keyType: input.keyType,
-      });
-      await this.audit.record("ssh.host_key_trust", {
-        workspaceId: trusted.workspaceId,
-        connectionId: trusted.connectionId,
-        hopIndex: trusted.hopIndex,
-        host: trusted.host,
-        port: trusted.port,
-        fingerprint: trusted.fingerprint,
-      });
-      return trusted;
-    }
-    if (name === "remote_list_directory") {
-      return this.manager.listDirectory(targetId, input.path || ".", {
-        includeHidden: input.includeHidden === true,
-        signal: context.signal,
-      });
-    }
-    if (name === "remote_browse_directories") {
-      return this.manager.browseDirectories(targetId, input.path || "~", {
-        includeHidden: input.includeHidden === true,
-      });
-    }
-    if (name === "remote_read_file") {
-      const paged = input.startLine !== undefined
-        || input.endLine !== undefined
-        || input.maxLines !== undefined;
-      const read = await this.manager.readFile(targetId, input.path, {
-        encoding: input.encoding || "utf8",
-        maxBytes: input.maxBytes ?? (paged ? 10 * 1024 * 1024 : undefined),
-        signal: context.signal,
-      });
-      if (!paged) return read;
-      if (read.encoding === "base64") {
-        throw new RemoteError(
-          "INVALID_ARGUMENT",
-          "Line paging is unavailable for base64 reads",
-        );
-      }
-      const lines = read.content.split("\n").map((line) => line.replace(/\r$/u, ""));
-      const startLine = input.startLine ?? 1;
-      const maxLines = input.maxLines ?? 2000;
-      let endLine = input.endLine ?? startLine + maxLines - 1;
-      if (!Number.isInteger(startLine) || startLine < 1) {
-        throw new RemoteError("INVALID_ARGUMENT", "startLine must be a positive integer");
-      }
-      if (!Number.isInteger(endLine) || endLine < startLine) {
-        throw new RemoteError("INVALID_ARGUMENT", "endLine must be at least startLine");
-      }
-      if (endLine - startLine + 1 > maxLines) endLine = startLine + maxLines - 1;
-      const selected = lines.slice(startLine - 1, endLine);
-      const content = selected
-        .map((line, index) => `${String(startLine + index).padStart(6)}\t${line}`)
-        .join("\n");
-      return {
-        ...read,
-        content,
-        paged: true,
-        startLine,
-        endLine: Math.min(endLine, lines.length),
-        totalLines: lines.length,
-        shownLines: selected.length,
-      };
-    }
-    if (name === "remote_stat") {
-      return this.manager.statPath(targetId, input.path);
-    }
-    if (name === "remote_write_file") {
-      const createParents = input.createParents !== undefined
-        ? input.createParents === true
-        : input.mkdir !== false;
-      return this.manager.writeFile(targetId, input.path, input.content, {
-        encoding: input.encoding || "utf8",
-        expectedRevision: input.expectedRevision,
-        createParents,
-        signal: context.signal,
-      });
-    }
-    if (name === "remote_edit") {
-      const remotePath = input.path ?? input.filePath ?? input.file_path;
-      const oldText = input.oldText ?? input.old ?? input.old_string;
-      const newText = input.newText ?? input.new ?? input.new_string;
-      if (typeof remotePath !== "string" || !remotePath) {
-        throw new RemoteError("INVALID_ARGUMENT", "remote_edit requires path (or file_path)");
-      }
-      if (typeof oldText !== "string") {
-        throw new RemoteError("INVALID_ARGUMENT", "remote_edit requires oldText (or old / old_string)");
-      }
-      if (typeof newText !== "string") {
-        throw new RemoteError("INVALID_ARGUMENT", "remote_edit requires newText (or new / new_string)");
-      }
-      if (input.replaceAll === true && input.count !== undefined) {
-        throw new RemoteError("INVALID_ARGUMENT", "Use either replaceAll or count, not both");
-      }
-      return this.manager.editFile(targetId, remotePath, {
-        oldText,
-        newText,
-        expectedRevision: input.expectedRevision,
-        replaceAll: input.replaceAll === true,
-        count: input.count,
-        encoding: input.encoding || "utf8",
-        signal: context.signal,
-      });
-    }
-    if (name === "remote_append") {
-      return this.manager.appendFile(targetId, input.path, input.content, {
-        expectedRevision: input.expectedRevision,
-        createIfMissing: input.createIfMissing !== false,
-        createParents: input.createParents !== false,
-        encoding: input.encoding || "utf8",
-        signal: context.signal,
-      });
-    }
-    if (name === "remote_create_directory") {
-      return this.manager.createDirectory(targetId, input.path, {
-        createParents: input.createParents !== false,
-        signal: context.signal,
-      });
-    }
-    if (name === "remote_move_path") {
-      const source = input.source ?? input.path;
-      const target = input.target ?? input.dest;
-      if (typeof source !== "string" || typeof target !== "string") {
-        throw new RemoteError(
-          "INVALID_ARGUMENT",
-          "remote_move_path requires source/path and target/dest",
-        );
-      }
-      const moved = await this.manager.movePath(targetId, source, target, {
-        overwrite: input.overwrite === true,
-        createParents: input.createParents !== false,
-        signal: context.signal,
-      });
-      await this.audit.record("file.move", {
-        workspaceId: targetId,
-        source,
-        target,
-        overwrite: input.overwrite === true,
-        result: "completed",
-      });
-      return moved;
-    }
-    if (name === "remote_delete_path") {
-      const deleted = await this.manager.deletePath(targetId, input.path, {
-        recursive: input.recursive === true,
-        confirm: input.confirm === true,
-        signal: context.signal,
-      });
-      await this.audit.record("file.delete", {
-        workspaceId: targetId,
-        path: input.path,
-        recursive: input.recursive === true,
-        removed: deleted.removedCount ?? deleted.removed ?? null,
-      });
-      return deleted;
-    }
-    if (name === "remote_search") {
-      const query = input.query ?? input.pattern;
-      const patternSyntax = input.patternSyntax
-        ?? (input.query === undefined ? "regex" : "literal");
-      return this.manager.search(targetId, query, {
-        path: input.path || ".",
-        mode: input.mode || "both",
-        caseSensitive: input.caseSensitive !== undefined
-          ? input.caseSensitive === true
-          : input.ignoreCase === false,
-        patternSyntax,
-        glob: input.glob ?? null,
-        contextLines: input.contextLines ?? 0,
-        includeHidden: input.includeHidden === true,
-        maxResults: input.maxResults ?? input.maxMatches ?? 50,
-        maxDepth: input.maxDepth ?? 8,
-        maxFileBytes: input.maxFileBytes ?? 512 * 1024,
-        maxEntries: input.maxEntries ?? 5000,
-        maxContentBytes: input.maxContentBytes ?? 32 * 1024 * 1024,
-        contentConcurrency: input.contentConcurrency ?? 4,
-        offset: input.offset ?? 0,
-        ignorePatterns: input.ignorePatterns || [],
-        useDefaultIgnores: input.useDefaultIgnores !== false,
-        useShellTools: input.useShellTools !== false,
-        maxDurationMs: input.maxDurationMs ?? 15000,
-        signal: context.signal,
-      });
-    }
-    if (name === "remote_search_start") {
-      const query = input.query ?? input.pattern;
-      const patternSyntax = input.patternSyntax
-        ?? (input.query === undefined ? "regex" : "literal");
-      const job = this.searchJobs.start(targetId, query, {
-        path: input.path || ".",
-        mode: input.mode || "both",
-        caseSensitive: input.caseSensitive !== undefined
-          ? input.caseSensitive === true
-          : input.ignoreCase === false,
-        patternSyntax,
-        glob: input.glob ?? null,
-        contextLines: input.contextLines ?? 0,
-        includeHidden: input.includeHidden === true,
-        maxResults: input.maxResults ?? input.maxMatches ?? 200,
-        maxDepth: input.maxDepth ?? 8,
-        maxFileBytes: input.maxFileBytes ?? 512 * 1024,
-        maxEntries: input.maxEntries ?? 5000,
-        maxContentBytes: input.maxContentBytes ?? 32 * 1024 * 1024,
-        contentConcurrency: input.contentConcurrency ?? 4,
-        ignorePatterns: input.ignorePatterns || [],
-        useDefaultIgnores: input.useDefaultIgnores !== false,
-        useShellTools: input.useShellTools !== false,
-        maxDurationMs: input.maxDurationMs ?? 15000,
-      });
-      return this._searchJobView(targetId, job.searchId);
-    }
-    if (name === "remote_search_status") {
-      this._validateSearchWorkspace(targetId, input.searchId);
-      return this.searchJobs.status(input.searchId, {
-        offset: input.offset ?? 0,
-        limit: input.limit ?? 50,
-      });
-    }
-    if (name === "remote_search_cancel") {
-      this._validateSearchWorkspace(targetId, input.searchId);
-      return this.searchJobs.cancel(input.searchId);
-    }
-    if (name === "remote_search_retry") {
-      this._validateSearchWorkspace(targetId, input.searchId);
-      const job = this.searchJobs.retry(input.searchId);
-      return this._searchJobView(targetId, job.searchId);
-    }
-    if (name === "remote_exec") {
-      if (input.promoteOnTimeout === true) {
-        throw new RemoteError(
-          "CAPABILITY_UNSUPPORTED",
-          "This Codex build exposes explicit background jobs instead of auto-promoting a timed-out foreground command",
-          {
-            requestedCapability: "promoteOnTimeout",
-            alternatives: ["remote_exec_start", "remote_exec_status", "remote_exec_log", "remote_exec_cancel"],
-          },
-        );
-      }
-      if (input.run_in_background === true) {
-        return this.execJobs.start(targetId, input.command, {
-          mode: input.mode || "shell",
-          args: input.args || [],
-          cwd: input.cwd || ".",
-          timeoutMs: input.timeoutMs,
-          maxOutputBytes: input.maxOutputBytes ?? 1024 * 1024,
-          env: input.env || {},
-          pty: input.pty === true,
-        });
-      }
-      return this.manager.exec(targetId, input.command, {
-        mode: input.mode || "shell",
-        args: input.args || [],
-        cwd: input.cwd || ".",
-        env: input.env || {},
-        timeoutMs: input.timeoutMs ?? 30000,
-        maxOutputBytes: input.maxOutputBytes ?? 1024 * 1024,
-        pty: input.pty === true,
-        signal: context.signal,
-      });
-    }
-    if (name === "remote_exec_start") {
-      return this.execJobs.start(targetId, input.command, {
-        mode: input.mode || "shell",
-        args: input.args || [],
-        cwd: input.cwd || ".",
-        timeoutMs: input.timeoutMs,
-        maxOutputBytes: input.maxOutputBytes,
-        env: input.env || {},
-        pty: input.pty === true,
-      });
-    }
-    if (name === "remote_exec_status") {
-      return this.execJobs.status(targetId, input.execId);
-    }
-    if (name === "remote_exec_wait") {
-      return this.execJobs.wait(targetId, input.execId, {
-        timeoutMs: input.timeoutMs,
-        signal: context.signal,
-      });
-    }
-    if (name === "remote_exec_log") {
-      return this.execJobs.log(targetId, input.execId, {
-        afterOffset: input.afterOffset ?? 0,
-        maxBytes: input.maxBytes ?? 65536,
-        encoding: input.encoding || "utf8",
-      });
-    }
-    if (name === "remote_exec_cancel") {
-      return this.execJobs.cancel(targetId, input.execId);
-    }
-    if (name === "remote_exec_list") {
-      return this.execJobs.list(targetId);
-    }
-    if (name === "remote_job_start") {
-      const job = await this.remoteSupervisor.start(targetId, input.command, {
-        label: input.label || null,
-        timeoutSeconds: input.timeoutSeconds ?? 86400,
-        cwd: input.cwd || null,
-        signal: context.signal,
-      });
-      await this.audit.record("remote.job", {
-        operation: "start",
-        workspaceId: targetId,
-        jobId: job.jobId,
-      });
-      return job;
-    }
-    if (name === "remote_job_status") {
-      return this.remoteSupervisor.status(targetId, input.jobId, { signal: context.signal });
-    }
-    if (name === "remote_job_wait") {
-      return this.remoteSupervisor.wait(targetId, input.jobId, {
-        timeoutMs: input.timeoutMs,
-        pollMs: input.pollMs,
-        signal: context.signal,
-      });
-    }
-    if (name === "remote_job_log") {
-      return this.remoteSupervisor.log(targetId, input.jobId, {
-        offset: input.offset ?? 0,
-        signal: context.signal,
-      });
-    }
-    if (name === "remote_job_cancel") {
-      const result = await this.remoteSupervisor.cancel(targetId, input.jobId, { signal: context.signal });
-      await this.audit.record("remote.job", {
-        operation: "cancel",
-        workspaceId: targetId,
-        jobId: input.jobId,
-      });
-      return result;
-    }
-    if (name === "remote_job_list") {
-      return this.remoteSupervisor.list(targetId, { signal: context.signal });
-    }
-    if (name === "remote_job_forget") {
-      requireConfirm(input);
-      const result = await this.remoteSupervisor.forget(targetId, input.jobId, { signal: context.signal });
-      await this.audit.record("remote.job", {
-        operation: "forget",
-        workspaceId: targetId,
-        jobId: input.jobId,
-      });
-      return result;
-    }
-    if (name === "remote_snapshot_create") {
-      const result = await this.snapshots.create(targetId, { label: input.label || null }, {
-        signal: context.signal,
-      });
-      await this.audit.record("workspace.snapshot", {
-        operation: "create",
-        workspaceId: targetId,
-        snapshotId: result.snapshot?.id || null,
-        fileCount: result.snapshot?.files ? Object.keys(result.snapshot.files).length : null,
-        totalBytes: result.snapshot?.totalBytes ?? null,
-      });
-      return result;
-    }
-    if (name === "remote_snapshot_list") {
-      return this.snapshots.list(targetId, { signal: context.signal });
-    }
-    if (name === "remote_snapshot_inspect") {
-      return this.snapshots.inspect(targetId, input.snapshotId, { signal: context.signal });
-    }
-    if (name === "remote_snapshot_restore") {
-      requireConfirm(input);
-      const result = await this.snapshots.restore(targetId, input.snapshotId, {
-        mode: input.mode || "all",
-        paths: input.paths || [],
-        hunks: input.hunks || [],
-        expectedCurrentTreeRevision: input.expectedCurrentTreeRevision,
-        confirm: input.confirm === true,
-      }, { signal: context.signal });
-      await this.audit.record("workspace.snapshot", {
-        operation: "restore",
-        workspaceId: targetId,
-        snapshotId: input.snapshotId,
-        mode: input.mode || "all",
-        restoredCount: result.count ?? result.restoredPaths?.length ?? 0,
-      });
-      return result;
-    }
-    if (name === "remote_snapshot_forget") {
-      requireConfirm(input);
-      const result = await this.snapshots.forget(targetId, input.snapshotId, {
-        confirm: input.confirm === true,
-      }, { signal: context.signal });
-      await this.audit.record("workspace.snapshot", {
-        operation: "forget",
-        workspaceId: targetId,
-        snapshotId: input.snapshotId,
-      });
-      return result;
-    }
-    if (name === "remote_host_resources") {
-      return this.resources.sample(targetId, {
-        timeoutMs: input.timeoutMs ?? 10000,
-        signal: context.signal,
-      });
-    }
-    if (name === "remote_lsp_symbols") {
-      return this.lsp.symbols(targetId, input.path, {
-        server: input.server || null,
-        timeoutMs: input.timeoutMs ?? 20000,
-        signal: context.signal,
-      });
-    }
-    if (name === "remote_lsp_diagnostics") {
-      return this.lsp.diagnostics(targetId, input.path, {
-        server: input.server || null,
-        timeoutMs: input.timeoutMs ?? 20000,
-        waitMs: input.waitMs ?? 1500,
-        signal: context.signal,
-      });
-    }
-    if (name === "remote_lsp_definition") {
-      return this.lsp.definition(targetId, input.path, {
-        line: input.line,
-        character: input.character,
-        server: input.server || null,
-        timeoutMs: input.timeoutMs ?? 20000,
-        signal: context.signal,
-      });
-    }
-    if (name === "remote_lsp_references") {
-      return this.lsp.references(targetId, input.path, {
-        line: input.line,
-        character: input.character,
-        includeDeclaration: input.includeDeclaration !== false,
-        server: input.server || null,
-        timeoutMs: input.timeoutMs ?? 20000,
-        signal: context.signal,
-      });
-    }
-    if (name === "remote_lsp_hover") {
-      return this.lsp.hover(targetId, input.path, {
-        line: input.line,
-        character: input.character,
-        server: input.server || null,
-        timeoutMs: input.timeoutMs ?? 20000,
-        signal: context.signal,
-      });
-    }
-    if (name === "remote_terminal_create") {
-      return this.manager.createTerminal(targetId, {
-        cwd: input.cwd || ".",
-        cols: input.cols ?? 80,
-        rows: input.rows ?? 24,
-        term: input.term || "xterm-256color",
-      });
-    }
-    if (name === "remote_terminal_read") {
-      this._validateTerminalWorkspace(input);
-      return this.manager.readTerminal(input.terminalId, {
-        afterSeq: input.afterSeq ?? 0,
-        maxBytes: input.maxBytes ?? 131072,
-      });
-    }
-    if (name === "remote_terminal_write") {
-      this._validateTerminalWorkspace(input);
-      return this.manager.writeTerminal(input.terminalId, input.data, {
-        encoding: input.encoding || "base64",
-      });
-    }
-    if (name === "remote_terminal_resize") {
-      this._validateTerminalWorkspace(input);
-      return this.manager.resizeTerminal(input.terminalId, {
-        cols: input.cols,
-        rows: input.rows,
-      });
-    }
-    if (name === "remote_terminal_close") {
-      this._validateTerminalWorkspace(input);
-      return this.manager.closeTerminal(input.terminalId);
-    }
-    if (name === "remote_terminal_list") {
-      return this.manager.listTerminals(targetId);
-    }
-    if (name === "remote_check_changes") {
-      return this.manager.checkChanges(
-        targetId,
-        {
-          directories: input.directories || ["."],
-          files: input.files || [],
-        },
-        { signal: context.signal },
-      );
-    }
-    if (name === "remote_git_status") {
-      return this.git.status(targetId, {
-        timeoutMs: input.timeoutMs,
-        maxOutputBytes: input.maxOutputBytes,
-        checkoutPath: input.checkoutPath,
-        signal: context.signal,
-      });
-    }
-    if (name === "remote_git_diff") {
-      return this.git.diff(targetId, {
-        path: input.path,
-        scope: input.scope || "worktree",
-        timeoutMs: input.timeoutMs,
-        maxOutputBytes: input.maxOutputBytes,
-        checkoutPath: input.checkoutPath,
-        signal: context.signal,
-      });
-    }
-    if (name === "remote_git_log") {
-      return this.git.log(targetId, {
-        limit: input.limit ?? 30,
-        skip: input.skip ?? 0,
-        timeoutMs: input.timeoutMs,
-        maxOutputBytes: input.maxOutputBytes,
-        checkoutPath: input.checkoutPath,
-        signal: context.signal,
-      });
-    }
-    if (name === "remote_git_branches") {
-      return this.git.branches(targetId, {
-        timeoutMs: input.timeoutMs,
-        maxOutputBytes: input.maxOutputBytes,
-        checkoutPath: input.checkoutPath,
-        signal: context.signal,
-      });
-    }
-    if (name === "remote_git_checkouts") {
-      return this.git.checkouts(targetId, {
-        timeoutMs: input.timeoutMs,
-        maxOutputBytes: input.maxOutputBytes,
-        checkoutPath: input.checkoutPath,
-        signal: context.signal,
-      });
-    }
-    if (name === "remote_git_show") {
-      return this.git.show(targetId, {
-        revision: input.revision ?? "HEAD",
-        path: input.path,
-        startLine: input.startLine,
-        endLine: input.endLine,
-        timeoutMs: input.timeoutMs,
-        maxOutputBytes: input.maxOutputBytes,
-        checkoutPath: input.checkoutPath,
-        signal: context.signal,
-      });
-    }
-    if (name === "remote_git_blame") {
-      return this.git.blame(targetId, {
-        path: input.path,
-        revision: input.revision,
-        startLine: input.startLine ?? 1,
-        maxLines: input.maxLines ?? 100,
-        timeoutMs: input.timeoutMs,
-        maxOutputBytes: input.maxOutputBytes,
-        checkoutPath: input.checkoutPath,
-        signal: context.signal,
-      });
-    }
-    if (name === "remote_git_compare") {
-      return this.git.compare(targetId, {
-        from: input.from,
-        to: input.to,
-        path: input.path,
-        timeoutMs: input.timeoutMs,
-        maxOutputBytes: input.maxOutputBytes,
-        checkoutPath: input.checkoutPath,
-        signal: context.signal,
-      });
-    }
-    if (name === "remote_mirror_create") {
-      return this.mirrors.create(targetId, {
-        localPath: input.localPath,
-        ignorePatterns: input.ignorePatterns,
-        confirm: input.confirm === true,
-      });
-    }
-    if (name === "remote_mirror_status") {
-      return this.mirrors.status(targetId);
-    }
-    if (name === "remote_mirror_pull") {
-      return this.mirrors.pull(targetId, {
-        dryRun: input.dryRun === true,
-        maxFiles: input.maxFiles,
-      });
-    }
-    if (name === "remote_mirror_push") {
-      return this.mirrors.push(targetId, {
-        dryRun: input.dryRun === true,
-        maxFiles: input.maxFiles,
-      });
-    }
-    if (name === "remote_mirror_preview") {
-      return this.mirrors.previewConflict(targetId, input.path);
-    }
-    if (name === "remote_mirror_resolve") {
-      return this.mirrors.resolve(targetId, input.path, {
-        action: input.action,
-        confirm: input.confirm === true,
-      });
-    }
-    if (name === "remote_mirror_remove") {
-      return this.mirrors.remove(targetId, {
-        confirm: input.confirm === true,
-        deleteLocal: input.deleteLocal === true,
-      });
-    }
-    if (name === "remote_mirror_watch") {
-      if (input.action === "status") return this.mirrors.watchStatus(targetId);
-      if (input.action === "start") {
-        return this.mirrors.watchStart(targetId, {
-          debounceMs: input.debounceMs,
-          autoPush: input.autoPush !== false,
-        });
-      }
-      return this.mirrors.watchControl(targetId, { action: input.action });
-    }
-    if (name === "remote_forward_start") {
-      return this.forwards.start(targetId, {
-        direction: input.direction || "local",
-        bindHost: input.bindHost || "127.0.0.1",
-        bindPort: input.bindPort,
-        targetHost: input.targetHost,
-        targetPort: input.targetPort,
-        confirm: input.confirm === true,
-        autoRestart: input.autoRestart !== false,
-      });
-    }
-    if (name === "remote_forward_stop") {
-      return this.forwards.stop(input.forwardId, targetId);
-    }
-    if (name === "remote_forward_restart") {
-      return this.forwards.restart(input.forwardId, targetId);
-    }
-    if (name === "remote_forward_list") {
-      const forwards = this.forwards.list(targetId);
-      return { workspaceId: targetId, forwards, count: forwards.length };
-    }
-    if (name === "remote_forward_preview") {
-      return this.forwards.preview(input.forwardId, targetId, input.path || "/");
-    }
-    if (name === "remote_memory_status") {
-      return this.memory.status();
-    }
-    if (name === "remote_memory_enable") {
-      return this.memory.enable(input.enabled === true);
-    }
-    if (name === "remote_memory_create") {
-      return this.memory.create(targetId, {
-        scope: input.scope || "project",
-        scopeId: input.scopeId,
-        title: input.title,
-        content: input.content,
-        tags: input.tags || [],
-      });
-    }
-    if (name === "remote_memory_search") {
-      return this.memory.search(targetId, {
-        query: input.query || "",
-        scope: input.scope || null,
-        scopeId: input.scopeId || null,
-        limit: input.limit ?? 50,
-        offset: input.offset ?? 0,
-      });
-    }
-    if (name === "remote_memory_read") {
-      return this.memory.read(targetId, input.memoryId);
-    }
-    if (name === "remote_memory_update") {
-      return this.memory.update(targetId, input.memoryId, {
-        title: input.title,
-        content: input.content,
-        tags: input.tags,
-        expectedRevision: input.expectedRevision,
-      });
-    }
-    if (name === "remote_memory_delete") {
-      return this.memory.remove(targetId, input.memoryId, { confirm: input.confirm === true });
-    }
-    if (name === "remote_memory_peer_export") {
-      if (input.format === "markdown") {
-        const exported = await this.memory.exportMarkdown(targetId);
-        const path = input.path || ".dsh/MEMORY.md";
-        let expectedRevision = null;
-        try {
-          const existing = await this.manager.readFile(targetId, path, {
-            encoding: "utf8",
-            maxBytes: 10 * 1024 * 1024,
-            signal: context.signal,
-          });
-          expectedRevision = existing.revision;
-        } catch (error) {
-          if (error?.code !== "NOT_FOUND") throw error;
-        }
-        const written = await this.manager.writeFile(targetId, path, exported.markdown, {
-          encoding: "utf8",
-          expectedRevision,
-          createParents: true,
-          signal: context.signal,
-        });
-        await this.audit.record("memory.sync", {
-          workspaceId: targetId,
-          operation: "markdown_export",
-          path,
-          records: exported.records,
-        });
-        return {
-          format: "markdown",
-          workspaceId: targetId,
-          path,
-          records: exported.records,
-          ...written,
-        };
-      }
-      return this.memory.exportBundle();
-    }
-    if (name === "remote_memory_peer_import") {
-      return this.memory.importBundle(input.bundle, { resolve: input.resolve || "abort" });
-    }
-    if (name === "remote_skill_list") {
-      return this.skills.list(targetId, { includeResources: input.includeResources === true });
-    }
-    if (name === "remote_skill_read") {
-      return this.skills.read(targetId, input.path);
-    }
-    if (name === "remote_skill_resource") {
-      return this.skills.readResource(targetId, input.path, input.resource);
-    }
-    if (name === "remote_skill_trust") {
-      return this.skills.trust(targetId, input.path, {
-        trusted: input.trusted === true,
-        confirm: input.confirm === true,
-      });
-    }
-    if (name === "remote_path_complete") {
-      return this.completions.complete(targetId, input.prefix || "", {
-        includeHidden: input.includeHidden === true,
-        caseSensitive: input.caseSensitive !== false,
-        limit: input.limit ?? 40,
-        signal: context.signal,
-      });
-    }
-    if (name === "remote_diagnostics_health") {
-      return this.diagnostics.health(targetId);
-    }
-    if (name === "remote_audit_list") {
-      return this.audit.list({
-        limit: input.limit ?? 100,
-        offset: input.offset ?? 0,
-        event: input.event || null,
-      });
-    }
-    if (name === "remote_audit_tail") {
-      return this.audit.tail({
-        limit: input.limit ?? 100,
-        event: input.event || null,
-      });
-    }
-    if (name === "remote_audit_clear") {
-      const result = await this.audit.clear({ confirm: input.confirm === true });
-      return result;
-    }
-    if (name === "remote_get_policy") {
-      const binding = await this.store.getConnectionForWorkspace(targetId);
-      return {
-        workspaceId: binding.workspaceId,
-        connectionId: binding.connectionId,
-        ...describePolicy(policyMode),
-      };
-    }
-    if (name === "remote_set_policy") {
-      requireConfirm(input);
-      const nextPolicy = normalizePolicyMode(input.policyMode);
-      if (typeof this.operatorApprovals?.consumePolicyApproval !== "function") {
-        throw new RemoteError(
-          "POLICY_APPROVAL_UNAVAILABLE",
-          "Operator approval is unavailable; change the session policy from the sidebar",
-        );
-      }
-      const binding = await this.store.getConnectionForWorkspace(targetId);
-      this.operatorApprovals.consumePolicyApproval(input.approvalToken, {
-        workspaceId: binding.workspaceId,
-        policyMode: nextPolicy,
-      });
-      const result = await this.store.setWorkspacePolicy(targetId, nextPolicy);
-      await this.audit.record("workspace.policy", {
-        workspaceId: result.workspaceId,
-        connectionId: result.connectionId,
-        policyMode: nextPolicy,
-      });
-      return {
-        ...result,
-        ...describePolicy(nextPolicy),
-      };
-    }
-    if (name === "remote_transfer_upload_start") {
-      return this.transfers.uploadStart(targetId, input.path, {
-        expectedRevision: input.expectedRevision,
-        overwrite: input.overwrite === true,
-        size: input.size,
-        maxBytes: input.maxBytes,
-        signal: context.signal,
-      });
-    }
-    if (name === "remote_transfer_upload_chunk") {
-      this._validateTransferWorkspace(targetId, input.transferId);
-      return this.transfers.uploadChunk(input.transferId, input.data);
-    }
-    if (name === "remote_transfer_upload_finish") {
-      this._validateTransferWorkspace(targetId, input.transferId);
-      return this.transfers.uploadFinish(input.transferId, { sha256: input.sha256 });
-    }
-    if (name === "remote_transfer_download_start") {
-      return this.transfers.downloadStart(targetId, input.path, {
-        maxBytes: input.maxBytes,
-        signal: context.signal,
-      });
-    }
-    if (name === "remote_transfer_download_read") {
-      this._validateTransferWorkspace(targetId, input.transferId);
-      return this.transfers.downloadRead(input.transferId, {
-        length: input.length ?? 1024 * 1024,
-      });
-    }
-    if (name === "remote_transfer_download_finish") {
-      this._validateTransferWorkspace(targetId, input.transferId);
-      return this.transfers.downloadFinish(input.transferId);
-    }
-    if (name === "remote_transfer_cancel") {
-      this._validateTransferWorkspace(targetId, input.transferId);
-      return this.transfers.cancel(input.transferId);
-    }
-    if (name === "remote_transfer_status") {
-      if (input.transferId) {
-        this._validateTransferWorkspace(targetId, input.transferId);
-        return this.transfers.status(input.transferId);
-      }
-      await this.transfers.cleanupPending(targetId);
-      const transfers = this.transfers.list({ workspaceId: targetId });
-      return { workspaceId: targetId, transfers, count: transfers.length };
-    }
-    if (name === "remote_transfer_list") {
-      const binding = await this.store.getConnectionForWorkspace(targetId);
-      const transfers = this.transfers.list({ workspaceId: binding.workspaceId });
-      return {
-        connectionId: binding.connectionId,
-        workspaceId: binding.workspaceId,
-        transfers,
-        count: transfers.length,
-      };
-    }
-    if (name === "remote_environment_info") {
-      return this.environment.info(targetId, {
-        timeoutMs: input.timeoutMs ?? 15000,
-        signal: context.signal,
-      });
-    }
-    if (name === "remote_connection_preflight") {
-      return this.environment.preflight(targetId, {
-        includeEnvironment: input.includeEnvironment !== false,
-      });
-    }
-    if (name === "remote_copy_path") {
-      return this.manager.copyPath(targetId, input.source, input.target, {
-        recursive: input.recursive === true,
-        createParents: input.createParents !== false,
-        overwrite: input.overwrite === true,
-        confirm: input.confirm === true,
-        expectedTargetRevision: input.expectedTargetRevision,
-        skipSymlinks: input.skipSymlinks === true,
-        verifySource: input.verifySource !== false,
-        maxBytes: input.maxBytes,
-        maxEntries: input.maxEntries,
-        maxDepth: input.maxDepth,
-        signal: context.signal,
-      });
-    }
-    if (name === "remote_edit_batch") {
-      return this.manager.editFileBatch(targetId, input.path, {
-        replacements: input.replacements,
-        expectedRevision: input.expectedRevision,
-        encoding: input.encoding || "utf8",
-        signal: context.signal,
-      });
-    }
-    if (name === "remote_directory_usage") {
-      return this.inspection.directoryUsage(targetId, input.path || ".", {
-        maxDepth: input.maxDepth ?? 4,
-        maxEntries: input.maxEntries ?? 5000,
-        maxTop: input.maxTop ?? 20,
-        signal: context.signal,
-      });
-    }
-    if (name === "remote_process_list") {
-      return this.inspection.processList(targetId, {
-        includeCommandLine: input.includeCommandLine === true,
-        sort: input.sort || "cpu",
-        maxEntries: input.maxEntries ?? 200,
-        timeoutMs: input.timeoutMs ?? 15000,
-        signal: context.signal,
-      });
+    const request = await new ToolRequestContext({
+      store: this.store,
+      toolName: name,
+      input,
+      targetScoped: CONNECTION_TARGET_TOOLS.has(name),
+    }).prepare();
+    const registered = findToolHandler(name);
+    if (registered) {
+      return registered({ runtime: this, input, context, request });
     }
     throw new RemoteError("UNKNOWN_TOOL", `Unknown tool: ${name}`);
-  }
-
-  async _resolveTarget(name, input) {
-    if (!CONNECTION_TARGET_TOOLS.has(name)) return null;
-    if (input.workspaceId) {
-      const binding = await this.store.getConnectionForWorkspace(input.workspaceId);
-      if (input.connectionId && input.connectionId !== binding.connectionId) {
-        throw new RemoteError(
-          "WORKSPACE_CONNECTION_MISMATCH",
-          "workspaceId and connectionId refer to different SSH connection profiles",
-          {
-            workspaceId: input.workspaceId,
-            connectionId: input.connectionId,
-            actualConnectionId: binding.connectionId,
-          },
-        );
-      }
-      return input.workspaceId;
-    }
-    if (input.connectionId) {
-      const connections = await this.store.listConnections();
-      if (connections.some((connection) => connection.id === input.connectionId)) {
-        return input.connectionId;
-      }
-      if (this.store.getConnectionForWorkspace) {
-        const workspace = await this.store
-          .getConnectionForWorkspace(input.connectionId)
-          .catch(() => null);
-        if (workspace) {
-          throw new RemoteError(
-            "WORKSPACE_ID_REQUIRED",
-            "This identifier is a remote workspace, not an SSH connection profile; pass it as workspaceId",
-            {
-              workspaceId: workspace.workspaceId,
-              connectionId: workspace.connectionId,
-            },
-          );
-        }
-      }
-      return input.connectionId;
-    }
-    throw new RemoteError(
-      "TARGET_REQUIRED",
-      "Specify workspaceId or connectionId; operations are never routed to the most recently used workspace",
-    );
-  }
-
-  _validateTerminalWorkspace(input) {
-    if (!input.workspaceId) return;
-    const terminal = this.manager.terminals.get(input.terminalId);
-    if (!terminal) return;
-    if (terminal.workspaceId !== input.workspaceId) {
-      throw new RemoteError(
-        "TERMINAL_WORKSPACE_MISMATCH",
-        "The terminal belongs to a different remote workspace",
-        {
-          terminalId: input.terminalId,
-          workspaceId: input.workspaceId,
-          actualWorkspaceId: terminal.workspaceId,
-        },
-      );
-    }
-  }
-
-  _validateTransferWorkspace(targetId, transferId) {
-    const job = this.transfers.jobs.get(transferId);
-    if (!job) return;
-    if (job.workspaceId !== targetId) {
-      throw new RemoteError(
-        "TRANSFER_WORKSPACE_MISMATCH",
-        "The transfer belongs to a different remote workspace",
-        {
-          transferId,
-          workspaceId: targetId,
-          actualWorkspaceId: job.workspaceId,
-          connectionId: job.connectionId,
-        },
-      );
-    }
-  }
-
-  _validateSearchWorkspace(targetId, searchId) {
-    const job = this.searchJobs.jobs.get(searchId);
-    if (!job) return;
-    if (job.workspaceId !== targetId) {
-      throw new RemoteError(
-        "SEARCH_JOB_WORKSPACE_MISMATCH",
-        "The search job belongs to a different remote workspace",
-        {
-          searchId,
-          workspaceId: targetId,
-          actualWorkspaceId: job.workspaceId,
-        },
-      );
-    }
-  }
-
-  _searchJobView(targetId, searchId) {
-    this._validateSearchWorkspace(targetId, searchId);
-    return this.searchJobs.status(searchId, { offset: 0, limit: 50 });
-  }
-}
-
-function requireConfirm(input) {
-  if (input.confirm !== true) {
-    throw new RemoteError("CONFIRMATION_REQUIRED", "This operation requires confirm=true");
   }
 }
