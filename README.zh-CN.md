@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  当前版本：<code>2.1.0</code> · 许可证：<strong>MIT</strong> · Node.js <code>&gt;= 22</code> · 全离线打包分发
+  当前版本：<code>2.1.1</code> · 许可证：<strong>MIT</strong> · Node.js <code>&gt;= 22</code> · 全离线打包分发
 </p>
 
 ---
@@ -163,8 +163,9 @@ git clone https://github.com/Mming-lau/codex-agy-remote-ssh.git ~/.gemini/config
 
 ---
 
-## 2.1.0 更新亮点
+## 2.1.1 更新亮点
 
+- **v2.1.1**：修复 Antigravity 连接失败问题——将 `mcp.json`、`mcp_config.json` 与 Antigravity 项目入口中的 MCP 服务名从 `remoteWorkbench` 缩短为 `ssh`（并在 `mcp.json` 补齐 `--host antigravity`），使全部 49 个工具均满足 Antigravity 64 字符命名上限（解决 `remote_connection_control`、`remote_browse_directories` 被丢弃的问题）；在 `scripts/check.mjs` 中新增 64 字符工具名回归校验；在中英文 README 开头补齐与原生 AI Agent SSH 的对比说明；新增三平台 GitHub Actions CI 工作流（`.github/workflows/ci.yml`）。
 - **v2.1.0**：项目更名为 `codex-agy-remote-ssh`，在 100% 保持 Codex 兼容的基础上增量加入 **Antigravity** 原生适配：双宿主 `plugin.json` 与 `mcp_config.json`（`agy-node`、`--host antigravity`、`--data-dir ${PLUGIN_DATA}`）、SEP-1865 `visibility: ["app"]` 工具可见性分层、`com.google.antigravity/ui` 辅助面板/全局入口与上下文胶囊、JSON-RPC `ping` 与 `toggle-aux-pane`/`open-link` 兼容、OpenSSH askpass 的 `ELECTRON_RUN_AS_NODE` 透传、双宿主 SSH 项目入口以及 Antigravity 宿主字体与能力自适应。
 - **v2.0.2**：收紧代码预览提示条间距并与代码框左对齐；调整编辑器顶栏顺序为「新建终端 → 保存 → 源码/预览」；完善字体与字号变量链路以自动跟随宿主排版设置。
 - **v2.0.0 – v2.0.1**：基于 `1.10.0` 完成纯界面层重构（紧凑单行工作区选择器、文件 / Git / 服务三段式切换、微双色图标、侧栏拖拽调宽、无缝扁平标签与底部终端分屏）。

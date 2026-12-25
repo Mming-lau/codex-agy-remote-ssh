@@ -1,6 +1,6 @@
 {
   "name": "codex-agy-remote-ssh",
-  "version": "2.1.0",
+  "version": "2.1.1",
   "private": true,
   "description": "Codex and Antigravity plugin for multi-workspace SSH/SFTP files, safe interactive authentication, PTY terminals, bounded remote commands, read-only Git, mirrors, forwarding, shared memory, remote Skills, and audit diagnostics.",
   "license": "MIT",

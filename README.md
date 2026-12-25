@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  Current version: <code>2.1.0</code> · License: <strong>MIT</strong> · Node.js <code>&gt;= 22</code> · Offline-bundled UI
+  Current version: <code>2.1.1</code> · License: <strong>MIT</strong> · Node.js <code>&gt;= 22</code> · Offline-bundled UI
 </p>
 
 ---
@@ -165,8 +165,9 @@ See [`skills/remote-ssh/SKILL.md`](./skills/remote-ssh/SKILL.md) for complete to
 
 ---
 
-## What's New in 2.1.0
+## What's New in 2.1.1
 
+- **v2.1.1**: Shortened the Antigravity MCP server key from `remoteWorkbench` to `ssh` in `mcp.json`, `mcp_config.json`, and Antigravity project launchers (with explicit `--host antigravity` in `mcp.json`) so all 49 tools fit within Antigravity's 64-character `^[a-zA-Z0-9_-]{1,64}$` limit (fixing dropped `remote_connection_control` / `remote_browse_directories`); added 64-character tool-name validation in `scripts/check.mjs`; documented why to use this plugin over native AI agent SSH in both READMEs; and added the cross-platform GitHub Actions CI workflow (`.github/workflows/ci.yml`).
 - **v2.1.0**: Renamed project to `codex-agy-remote-ssh` and added incremental **Antigravity** support while preserving 100% Codex compatibility: dual-host `plugin.json` + `mcp_config.json` (`agy-node`, `--host antigravity`, `--data-dir ${PLUGIN_DATA}`), SEP-1865 `visibility: ["app"]` tool catalog, `com.google.antigravity/ui` side-pane/global entrypoints and context pills, JSON-RPC `ping` & `toggle-aux-pane` / `open-link` handling, `ELECTRON_RUN_AS_NODE` propagation for OpenSSH askpass, dual-host SSH project launchers, and Antigravity font/capability adaptation.
 - **v2.0.2**: Tightened code preview banner spacing aligned with the code frame, reordered editor toolbar actions (`New Terminal → Save → Source/Preview`), and wired UI/code font variables to follow host typography automatically.
 - **v2.0.0 – v2.0.1**: Full UI visual overhaul on top of `1.10.0` (compact single-line workspace bar, segmented `Files / Git / Services` navigation, micro-duotone icons, resizable sidebar splitter, seamless flat tabs, docked terminal split).
