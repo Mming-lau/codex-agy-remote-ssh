@@ -18,6 +18,30 @@
 
 ---
 
+## Why Use This Plugin Instead of Native AI Agent SSH?
+
+Most AI coding tools connect to remote Linux machines in one of two native ways: installing a **remote IDE/agent server binary** on the target host, or letting the agent run **ad-hoc `ssh` shell commands** from your local terminal. Both approaches break down quickly in enterprise, air-gapped, legacy-Linux, or multi-workspace environments.
+
+**Remote SSH Workbench** runs **100% locally** over standard SSH/SFTP and combines a visual sidebar workbench with 26 workspace-bounded MCP tools:
+
+- **Zero remote installation (works on CentOS 7, old glibc & air-gapped hosts)** — Nothing is downloaded or executed as a daemon on the remote server. Even locked-down intranet machines with outdated glibc or no outbound internet work out of the box (including via the local SSH Project Launcher).
+- **Safe interactive authentication without leaking secrets** — Ad-hoc `ssh` calls hang on password, key passphrase, or 2FA/OTP prompts and tempt users to paste secrets into chat or disable host checks. This plugin enforces strict `known_hosts` + SHA-256 verification and collects credentials solely through a private local UI channel — never in chat history, tool arguments, or logs.
+- **Structured, conflict-safe edits instead of fragile shell quoting** — Raw `ssh` commands rely on brittle `sed`/`cat`/`awk` one-liners that can corrupt non-UTF-8 files (`GBK`/`GB18030`/`UTF-16`), strip BOM/CRLF, or silently overwrite concurrent changes. Here, file edits use atomic `remote_edit` / `remote_edit_batch` with `expectedRevision` conflict checks, encoding/EOL preservation, and strict workspace/symlink boundaries.
+- **Explicit safety boundaries & bounded context** — Session policies (`read-only` / `workspace-write` / `danger-full-access`) require manual user approval in the UI with a 60-second single-use token; Git tools are strictly read-only; reads, searches, and command logs enforce hard byte/time budgets with explicit truncation flags instead of flooding the model context.
+- **Persistent shared connection + visual human-in-the-loop workbench** — Rather than re-handshaking on every command (painful behind jump hosts or OTP), multiple workspaces share one connection with heartbeat and bounded reconnect, paired with a native file tree, multi-tab editor, Git diff viewer, and offline `xterm.js` PTY terminal inside both **Codex Desktop** and **Antigravity**.
+
+| Capability | Native AI Agent SSH (Remote Binary / Raw `ssh` Shell) | Remote SSH Workbench (`codex-agy-remote-ssh`) |
+| --- | --- | --- |
+| **Remote host footprint** | Remote-SSH requires deploying a remote server binary (often fails on old glibc / air-gapped hosts) | **Zero remote install** — runs entirely locally over standard SSH/SFTP |
+| **Auth & 2FA / OTP** | Shell `ssh` hangs on interactive prompts or risks exposing secrets in chat/env | **Private local auth channel** — strict SHA-256 host-key verification; passwords/OTPs never enter chat or logs |
+| **File reading & editing** | Fragile shell quoting (`sed`/`cat`), easy encoding/CRLF corruption, no conflict guard | **Structured atomic edits** (`remote_edit` / `remote_edit_batch`) with `REVISION_CONFLICT` checks & `GBK`/`UTF-16`/BOM/EOL preservation |
+| **Scope & permission control** | Unrestricted remote shell; agent can run outside target repo or mutate Git accidentally | **Workspace-bounded tools**, user-approved `read-only` / `workspace-write` policy modes, and **strictly read-only Git tools** |
+| **Connection & output limits** | Per-command SSH overhead; noisy logs can overflow context or stall the agent | **Shared multiplexed connection** (heartbeat + bounded reconnect), cancellable background jobs, strict byte/time budgets |
+| **Visual collaboration** | Raw terminal text only, or requires switching to a separate IDE window | **Built-in sidebar workbench**: file tree, editor/preview, Git diff/blame, and offline `xterm.js` PTY terminal |
+| **Dual-host consistency** | Different setup and behavior across tools | **One offline-bundled plugin** for both **Codex Desktop** and **Antigravity** |
+
+---
+
 ## Preview
 
 <p align="center">
