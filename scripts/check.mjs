@@ -125,10 +125,11 @@ async function main() {
   await import("./stable-regression.mjs");
   await import("./project-regression.mjs");
   assert.match(VERSION, /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/u);
-  const [packageJson, pluginJson, codexPluginJson, mcpConfigJson, readme, readmeZh, limits, html, agyHtml] = await Promise.all([
+  const [packageJson, pluginJson, codexPluginJson, mcpJson, mcpConfigJson, readme, readmeZh, limits, html, agyHtml] = await Promise.all([
     readJson("package.json"),
     readJson("plugin.json"),
     readJson(".codex-plugin/plugin.json"),
+    readJson("mcp.json"),
     readJson("mcp_config.json"),
     fs.readFile(path.join(root, "README.md"), "utf8"),
     fs.readFile(path.join(root, "README.zh-CN.md"), "utf8"),
@@ -143,13 +144,25 @@ async function main() {
   assert.equal(pluginJson.logo, "assets/icon.svg", "plugin.json logo must point to assets/icon.svg");
   assert.equal(codexPluginJson.name, "codex-agy-remote-ssh", ".codex-plugin/plugin.json name must be codex-agy-remote-ssh");
   assert.equal(codexPluginJson.version, VERSION, ".codex-plugin/plugin.json version must match server/version.mjs");
-  assert.ok(mcpConfigJson?.mcpServers?.remoteWorkbench, "mcp_config.json must declare remoteWorkbench");
-  assert.ok(
-    Array.isArray(mcpConfigJson.mcpServers.remoteWorkbench.args) &&
-    mcpConfigJson.mcpServers.remoteWorkbench.args.some((arg) => arg.includes("server/main.mjs")) &&
-    mcpConfigJson.mcpServers.remoteWorkbench.args.includes("antigravity"),
-    "mcp_config.json must launch server/main.mjs with --host antigravity",
-  );
+  for (const [label, manifest] of [["mcp.json", mcpJson], ["mcp_config.json", mcpConfigJson]]) {
+    assert.ok(manifest?.mcpServers?.ssh, `${label} must declare ssh`);
+    assert.ok(
+      Array.isArray(manifest.mcpServers.ssh.args) &&
+      manifest.mcpServers.ssh.args.some((arg) => arg.includes("server/main.mjs")) &&
+      manifest.mcpServers.ssh.args.includes("antigravity"),
+      `${label} must launch server/main.mjs with --host antigravity`,
+    );
+    for (const serverName of Object.keys(manifest.mcpServers)) {
+      for (const definition of MCP_TOOL_DEFINITIONS) {
+        const qualified = `mcp_${pluginJson.name}_${serverName}_${definition.name}`;
+        assert.match(
+          qualified,
+          /^[a-zA-Z0-9_-]{1,64}$/u,
+          `Antigravity MCP tool name in ${label} exceeds 64-char limit or has invalid chars (${qualified.length}): ${qualified}`,
+        );
+      }
+    }
+  }
   assert.equal(readme.includes(`Current version: <code>${VERSION}</code>`), true, "README.md must state current version");
   assert.equal(readme.includes("./README.zh-CN.md"), true, "README.md must link to README.zh-CN.md");
   assert.equal(readmeZh.includes(`当前版本：<code>${VERSION}</code>`), true, "README.zh-CN.md must state current version");

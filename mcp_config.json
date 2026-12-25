@@ -1,6 +1,6 @@
 {
   "mcpServers": {
-    "remoteWorkbench": {
+    "ssh": {
       "command": "agy-node",
       "args": [
         "${PLUGIN_ROOT}/server/main.mjs",

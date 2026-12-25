@@ -1,11 +1,13 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
   "mcpServers": {
-    "remoteWorkbench": {
+    "ssh": {
       "type": "stdio",
       "command": "node",
       "args": [
-        "./server/main.mjs"
+        "./server/main.mjs",
+        "--host",
+        "antigravity"
       ],
       "cwd": "./"
     }

@@ -181,7 +181,7 @@ try {
   const agyManifest = JSON.parse(await fs.readFile(path.join(agyPluginDir, "plugin.json"), "utf8"));
   assert.equal(agyManifest.name, "codex-agy-remote-ssh");
   const agyConfig = JSON.parse(await fs.readFile(path.join(agyPluginDir, "mcp_config.json"), "utf8"));
-  const [, ...agyArgs] = agyConfig.mcpServers.remoteWorkbench.args;
+  const [, ...agyArgs] = agyConfig.mcpServers.ssh.args;
   const agyBoundStore = new ConfigStore(projectOptions(agyArgs));
   assert.equal(agyBoundStore.host, "antigravity");
   await agyBoundStore.projectBinding();

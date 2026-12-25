@@ -143,7 +143,7 @@ function antigravityProjectConfig(
   if (electronRunAsNode) {
     server.env = { ELECTRON_RUN_AS_NODE: "1" };
   }
-  return `${JSON.stringify({ mcpServers: { remoteWorkbench: server } }, null, 2)}\n`;
+  return `${JSON.stringify({ mcpServers: { ssh: server } }, null, 2)}\n`;
 }
 
 const instructions = [
