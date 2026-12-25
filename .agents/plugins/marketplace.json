@@ -1,11 +1,11 @@
 {
-  "name": "remote-ssh-workbench",
+  "name": "codex-remote-ssh",
   "interface": {
     "displayName": "Remote SSH Workbench"
   },
   "plugins": [
     {
-      "name": "remote-ssh-workbench",
+      "name": "codex-remote-ssh",
       "source": {
         "source": "local",
         "path": "."

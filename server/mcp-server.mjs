@@ -29,7 +29,7 @@ export class McpServer {
     this.uiLoader = uiLoader || (() => loadWorkbenchUi(authBroker));
     this.version = version;
     const tools = this.backend.list();
-    this.instructions = buildInstructions(Array.isArray(tools) ? tools.length : 0);
+    this.instructions = buildInstructions(Array.isArray(tools) ? tools.length : 0, this.backend.project);
   }
 
   async handleMessage(message, context = {}) {
@@ -60,7 +60,7 @@ export class McpServer {
             resources: { subscribe: false, listChanged: false },
             logging: {},
           },
-          serverInfo: { name: "remote-ssh-workbench", version: this.version },
+          serverInfo: { name: "codex-remote-ssh", version: this.version },
           instructions: this.instructions,
         },
       };

@@ -59,7 +59,7 @@ export class SearchJobService {
   }
 
   start(targetId, query, options = {}) {
-    this._cancelWorkspaceRunning(targetId);
+    this.abortWorkspace(targetId);
     this._prune();
     if (this.jobs.size >= this.maxJobs) {
       throw new RemoteError(
@@ -94,11 +94,9 @@ export class SearchJobService {
     return this._view(job);
   }
 
-  _cancelWorkspaceRunning(targetId) {
+  abortWorkspace(targetId) {
     for (const job of this.jobs.values()) {
-      if (job.workspaceId !== targetId || !["queued", "running"].includes(job.state)) continue;
-      job.controller.abort();
-      job.state = "cancelling";
+      if (job.workspaceId === targetId) this._cancel(job);
     }
   }
 
@@ -144,6 +142,10 @@ export class SearchJobService {
           }
         },
       }).then((result) => {
+        if (job.controller.signal.aborted) {
+          job.state = "cancelled";
+          return;
+        }
         job.result = result;
         job.partialMatches = result.matches || [];
         job.state = "completed";
@@ -158,7 +160,7 @@ export class SearchJobService {
         });
       }).catch((error) => {
         job.error = sanitizedError(error);
-        job.state = error?.code === "CANCELLED" ? "cancelled" : "failed";
+        job.state = job.controller.signal.aborted || error?.code === "CANCELLED" ? "cancelled" : "failed";
       }).finally(() => {
         job.finishedAt = new Date().toISOString();
         this.running.delete(id);
@@ -180,17 +182,21 @@ export class SearchJobService {
 
   cancel(id) {
     const job = this._job(id);
+    this._cancel(job);
+    return this._view(job);
+  }
+
+  _cancel(job) {
     if (["queued", "running"].includes(job.state)) {
       job.state = "cancelling";
       job.controller.abort();
-      const index = this.queue.indexOf(id);
+      const index = this.queue.indexOf(job.id);
       if (index >= 0) this.queue.splice(index, 1);
       if (!job.promise) {
         job.state = "cancelled";
         job.finishedAt = new Date().toISOString();
       }
     }
-    return this._view(job);
   }
 
   retry(id) {
@@ -205,10 +211,8 @@ export class SearchJobService {
   }
 
   close() {
-    for (const job of this.jobs.values()) {
-      if (["queued", "running"].includes(job.state)) job.controller.abort();
-    }
-    this.queue = [];
+    for (const job of this.jobs.values()) this._cancel(job);
+    this.jobs.clear();
   }
 
   snapshot() {
@@ -244,7 +248,7 @@ export class SearchJobService {
       limit,
       available: source.length,
       totalMatched: total,
-      hasMore: Boolean(job.result?.hasMore) || offset + page.length < source.length,
+      hasMore: offset + page.length < source.length,
       partial: job.state === "running" ? true : Boolean(job.result?.partial),
       truncated: Boolean(job.result?.truncated),
       truncatedReasons: job.result?.truncatedReasons || job.progress?.truncatedReasons || [],

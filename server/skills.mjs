@@ -6,7 +6,6 @@ import { RemoteError } from "./errors.mjs";
 const SKILL_ROOTS = [".codex/skills", ".agents/skills", ".dsh/skills"];
 const MAX_SKILLS = 100;
 const MAX_SKILL_BYTES = 256 * 1024;
-const MAX_RESOURCE_BYTES = 512 * 1024;
 
 function digest(text) {
   return createHash("sha256").update(text, "utf8").digest("hex");
@@ -36,10 +35,6 @@ function parseFrontmatter(text) {
     result[match[1]] = match[2].replace(/^["']|["']$/gu, "").slice(0, 500);
   }
   return result;
-}
-
-function skillPath(root, name) {
-  return `${root}/${name}/SKILL.md`;
 }
 
 export class SkillService {
@@ -84,7 +79,7 @@ export class SkillService {
     return `${workspaceId}:${skillFile}`;
   }
 
-  async list(workspaceId, { includeResources = false } = {}) {
+  async list(workspaceId) {
     const trust = await this._load();
     const discovered = [];
     const failures = [];
@@ -158,27 +153,6 @@ export class SkillService {
       trusted: trust.trusted[key] === hash,
       staleTrust: Boolean(trust.trusted[key] && trust.trusted[key] !== hash),
       enabled: trust.trusted[key] === hash && trust.disabled[key] !== hash,
-    };
-  }
-
-  async readResource(workspaceId, skillFile, resource) {
-    const file = cleanRelative(skillFile);
-    const relative = cleanRelative(resource);
-    if (!SKILL_ROOTS.some((root) => file.startsWith(`${root}/`))) {
-      throw new RemoteError("SKILL_PATH_OUTSIDE_ALLOWED_ROOTS", "Skill file is outside approved skill directories");
-    }
-    const root = `${path.posix.dirname(file)}/`;
-    const target = `${root}${relative}`;
-    const read = await this.manager.readFile(workspaceId, target, {
-      encoding: "utf8",
-      maxBytes: MAX_RESOURCE_BYTES,
-    });
-    return {
-      workspaceId,
-      path: target,
-      content: read.content,
-      revision: read.revision || digest(read.content),
-      bytes: read.bytes,
     };
   }
 

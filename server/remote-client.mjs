@@ -1,3 +1,6 @@
+import { readLinePage } from "./line-reader.mjs";
+import { DirectoryPager } from "./directory-pager.mjs";
+import { LogFollowers } from "./file-window.mjs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -22,7 +25,7 @@ import {
   createPreferredKeyAgent,
   readIdentityMaterial,
 } from "./ssh-identities.mjs";
-import { expandHome, fingerprintFromHex, isWithinRoot, relativeRemotePath, sha256Hex } from "./util.mjs";
+import { expandHome, fingerprintFromHex, isWithinRoot, sha256Hex } from "./util.mjs";
 import {
   isConnectionFailure,
   normalizeHeartbeatOptions,
@@ -30,14 +33,13 @@ import {
   reconnectDelayMs,
 } from "./reconnect.mjs";
 import { buildExecCommandPlan, posixShellQuote, TailBuffer } from "./exec-utils.mjs";
-import { detectPlatform, toGitBashPath } from "./platform-detect.mjs";
+import { detectPlatform } from "./platform-detect.mjs";
 import { PersistentPowerShellSession } from "./powershell-session.mjs";
 import { openOpenSshBackend } from "./openssh-backend.mjs";
 import { detectTextFormat } from "./text-format.mjs";
 import { FairRefreshScheduler } from "./refresh-scheduler.mjs";
 import { ChangeTracker } from "./change-detector.mjs";
 import { runChangeHashJobs } from "./change-hash.mjs";
-import { boundedConcurrency, runBounded } from "./bounded-concurrency.mjs";
 import { atomicReplaceRemoteFile } from "./remote-write.mjs";
 import { copyRemotePath } from "./path-copy.mjs";
 import { applyLiteralEdits } from "./batch-edit.mjs";
@@ -49,18 +51,7 @@ import {
   sftpRequestTimeoutError,
   sftpRequestTimeoutForHeartbeat,
 } from "./sftp-watchdog.mjs";
-import {
-  compileNameGlob,
-  compileSearchMatcher,
-  searchFileContent,
-} from "./search-file.mjs";
-import {
-  DEFAULT_SHELL_IGNORE_PATTERNS,
-  buildRipgrepArgs,
-  isProtectedSearchPath,
-  parseRipgrepJsonLines,
-  shellSearchResult,
-} from "./shell-search.mjs";
+import { HARD_MAX_SEARCH_CONCURRENCY, invalidateSearchPages, searchWorkspace } from "./workspace-search.mjs";
 import {
   decodeTextBytes,
   encodeTextBytes,
@@ -78,18 +69,6 @@ const { Client } = ssh2;
 const posix = path.posix;
 const MAX_FILE_BYTES = 10 * 1024 * 1024;
 const DEFAULT_READ_BYTES = 2 * 1024 * 1024;
-const DEFAULT_SEARCH_FILE_BYTES = 512 * 1024;
-const MAX_SEARCH_FILE_BYTES = 64 * 1024 * 1024;
-const DEFAULT_SEARCH_CONTENT_BYTES = 32 * 1024 * 1024;
-const MAX_SEARCH_CONTENT_BYTES = 256 * 1024 * 1024;
-const DEFAULT_SEARCH_ENTRIES = 5000;
-const MAX_SEARCH_ENTRIES = 100000;
-const SEARCH_READ_CHUNK_BYTES = 64 * 1024;
-const MAX_SEARCH_SNIPPET_CHARS = 240;
-const MAX_SEARCH_IGNORE_PATTERNS = 100;
-const DEFAULT_SEARCH_IGNORE_PATTERNS = Object.freeze([
-  ...DEFAULT_SHELL_IGNORE_PATTERNS,
-]);
 const DEFAULT_EXEC_TIMEOUT_MS = 30000;
 const MAX_EXEC_TIMEOUT_MS = 600000;
 const DEFAULT_BACKGROUND_EXEC_TIMEOUT_MS = 24 * 60 * 60 * 1000;
@@ -116,7 +95,6 @@ const MAX_SFTP_PENDING_REQUESTS = 64;
 const CHANGE_HASH_CHUNK_BYTES = 64 * 1024;
 const CHANGE_HASH_CONCURRENCY = 4;
 const DEFAULT_SEARCH_CONCURRENCY = 4;
-const HARD_MAX_SEARCH_CONCURRENCY = 8;
 
 function boundedInteger(value, fallback, minimum, maximum) {
   const number = Number(value);
@@ -362,6 +340,7 @@ export function createSftpApi(sftp, {
       });
     }), "open"),
     close: (handle) => call("close", handle),
+    fstat: (handle) => call("fstat", handle),
     read: (handle, buffer, offset, length, position) => schedule(() =>
       new Promise((resolve, reject) => {
         sftp.read(handle, buffer, offset, length, position, (error, bytesRead) => {
@@ -376,6 +355,21 @@ export function createSftpApi(sftp, {
           else resolve();
         });
       }), "write"),
+    openDirectory: (remotePath) => schedule((task) => new Promise((resolve, reject) => {
+      sftp.opendir(remotePath, (error, handle) => {
+        if (task.settled) {
+          if (!error && handle) { try { sftp.close(handle, () => {}); } catch {} }
+        } else if (error) reject(mapSftpError(error, remotePath));
+        else resolve(handle);
+      });
+    }), "opendir"),
+    readDirectory: (handle) => schedule(() => new Promise((resolve, reject) => {
+      sftp.readdir(handle, { full: true }, (error, entries) => {
+        if (error?.code === 1) resolve([]);
+        else if (error) reject(mapSftpError(error, "readdir"));
+        else resolve(entries);
+      });
+    }), "readdir"),
     readdir: (remotePath) => call("readdir", remotePath),
     stat: (remotePath) => call("stat", remotePath),
     lstat: (remotePath) => call("lstat", remotePath),
@@ -1775,6 +1769,8 @@ export class RemoteManager {
     this.credentialStore = credentialStore;
     this.credentials = new Map();
     this.sessions = new Map();
+    this.directoryPager = new DirectoryPager();
+    this.logFollowers = new LogFollowers();
     this.locks = new Map();
     this.states = new Map();
     this.workspaceLeases = new Map();
@@ -2000,7 +1996,6 @@ export class RemoteManager {
         generation: 0,
         openAbort: null,
         lastError: null,
-        waiters: [],
       };
       this.states.set(id, state);
     }
@@ -2037,16 +2032,6 @@ export class RemoteManager {
     }
   }
 
-  _resolveWaiters(state, session) {
-    const waiters = state.waiters.splice(0);
-    for (const waiter of waiters) waiter.resolve(session);
-  }
-
-  _rejectWaiters(state, error) {
-    const waiters = state.waiters.splice(0);
-    for (const waiter of waiters) waiter.reject(error);
-  }
-
   _markTerminalsForSession(session, state, error = null) {
     for (const terminal of this.terminals.values()) {
       if (terminal.session !== session) continue;
@@ -2064,6 +2049,8 @@ export class RemoteManager {
     notifyTerminals = true,
   } = {}) {
     if (!session) return;
+    void this.directoryPager.closeWhere(page => page.api === session.api || page.connectionId === session.connectionId);
+    void this.logFollowers.closeWhere(page => page.api === session.api || page.connectionId === session.connectionId);
     if (this.sessions.get(session.id) === session) this.sessions.delete(session.id);
     if (notifyTerminals) this._markTerminalsForSession(session, terminalState, terminalError);
     try {
@@ -2228,7 +2215,6 @@ export class RemoteManager {
         { cause: String(state.lastError?.details?.cause || state.lastError?.message || "").slice(0, 500) },
       );
       state.lastError = error;
-      this._rejectWaiters(state, error);
       this._emitLifecycle({
         type: "disconnected",
         connectionId: id,
@@ -2285,7 +2271,6 @@ export class RemoteManager {
         session,
         reconnected: true,
       });
-      this._resolveWaiters(state, session);
       return session;
     })();
     state.reconnectPromise = operation;
@@ -2317,37 +2302,16 @@ export class RemoteManager {
         this._scheduleReconnect(id, state);
       } else {
         state.state = "disconnected";
-        const terminalError = new RemoteError(
+        state.lastError = new RemoteError(
           "SSH_RECONNECT_FAILED",
           `SSH reconnect failed after ${state.retryAttempt} attempts`,
           { cause: String(error?.details?.cause || error?.message || error).slice(0, 500) },
         );
-        state.lastError = terminalError;
-        this._rejectWaiters(state, terminalError);
       }
       return null;
     } finally {
       if (state.reconnectPromise === operation) state.reconnectPromise = null;
     }
-  }
-
-  _waitForReconnect(id, state = this._state(id)) {
-    const existing = this.sessions.get(id);
-    if (existing && state.state === "connected") return Promise.resolve(existing);
-    if (state.manualDisconnect || this.shuttingDown) {
-      return Promise.reject(new RemoteError(
-        "NOT_CONNECTED",
-        "SSH connection is disconnected; reconnect manually",
-        { connectionId: id },
-      ));
-    }
-    if (state.state !== "reconnecting" && !state.retryTimer && !state.reconnectPromise) {
-      state.state = "reconnecting";
-      this._scheduleReconnect(id, state);
-    }
-    return new Promise((resolve, reject) => {
-      state.waiters.push({ resolve, reject });
-    });
   }
 
   async _open(id, { signal } = {}) {
@@ -2594,27 +2558,6 @@ export class RemoteManager {
     });
   }
 
-  async _withSession(targetId, operation) {
-    const binding = await this._binding(targetId);
-    const id = binding.connectionId;
-    const session = await this._ensureTransport(id);
-    try {
-      return await operation(session);
-    } catch (error) {
-      if (!isConnectionFailure(error) || this.sessions.get(id) !== session) throw error;
-      this._handleUnexpectedSessionLoss(session, error);
-      throw new RemoteError(
-        "SSH_CONNECTION_LOST",
-        "SSH connection was lost while the operation was running; the operation was not retried",
-        {
-          connectionId: id,
-          operationRetried: false,
-          cause: String(error?.message || error).slice(0, 500),
-        },
-      );
-    }
-  }
-
   async _withWorkspace(targetId, operation, { write = false } = {}) {
     const binding = await this._binding(targetId);
     const profileId = binding.connectionId;
@@ -2647,6 +2590,8 @@ export class RemoteManager {
             cause: String(error?.message || error).slice(0, 500),
           },
         );
+      } finally {
+        if (write) invalidateSearchPages(transport.api);
       }
     };
     return write
@@ -2654,21 +2599,8 @@ export class RemoteManager {
       : run();
   }
 
-  async _withWrite(targetId, operation) {
-    return this._withWorkspace(targetId, operation, { write: true });
-  }
-
   async _withWorkspaceWrite(targetId, operation) {
     return this._withWorkspace(targetId, operation, { write: true });
-  }
-
-  async _resolveTransportTarget(targetId) {
-    const binding = await this._binding(targetId);
-    return binding.connectionId;
-  }
-
-  async _connectTransport(profileId) {
-    return this._ensureTransport(profileId);
   }
 
   async connect(id) {
@@ -2713,7 +2645,6 @@ export class RemoteManager {
       state.state = "connected";
       state.lastError = null;
       this._retainWorkspace(binding);
-      this._resolveWaiters(state, session);
       this._emitLifecycle({
         type: "connected",
         connectionId: profileId,
@@ -2735,7 +2666,6 @@ export class RemoteManager {
       if (state.generation === generation && !state.manualDisconnect) {
         state.state = "disconnected";
         state.lastError = error;
-        this._rejectWaiters(state, error);
         this._emitLifecycle({
           type: "connectionFailed",
           connectionId: profileId,
@@ -2769,11 +2699,6 @@ export class RemoteManager {
     state.state = "disconnected";
     state.retryAttempt = 0;
     state.retryDelayMs = 0;
-    const error = new RemoteError("NOT_CONNECTED", "SSH connection was disconnected by the user", {
-      connectionId: profileId,
-      workspaceId: binding.workspaceId,
-    });
-    this._rejectWaiters(state, error);
     const session = this.sessions.get(profileId);
     if (session) await this._disposeSession(session, { terminalState: "disconnected" });
     this._emitLifecycle({ type: "disconnected", connectionId: profileId, manual: true });
@@ -2788,6 +2713,8 @@ export class RemoteManager {
   async closeWorkspace(id) {
     const binding = await this._binding(id);
     const profileId = binding.connectionId;
+    await this.directoryPager.closeWhere(page => page.workspaceId === binding.workspaceId);
+    await this.logFollowers.closeWhere(page => page.workspaceId === binding.workspaceId);
     this.sessions.get(profileId)?.workspaceRoots?.delete?.(binding.workspaceId);
     const leased = this.workspaceLeases.get(profileId);
     if (leased) {
@@ -2813,11 +2740,6 @@ export class RemoteManager {
       this._cancelRetryTimer(state);
       this._cancelOpenAttempt(state);
       state.state = "disconnected";
-      this._rejectWaiters(state, new RemoteError(
-        "NOT_CONNECTED",
-        "The last workspace using this SSH connection was closed",
-        { connectionId: profileId, workspaceId: binding.workspaceId },
-      ));
       await this._disposeSession(session, { terminalState: "disconnected" });
       this._emitLifecycle({ type: "disconnected", connectionId: profileId, manual: true });
       this.clearCredentials(profileId);
@@ -2842,10 +2764,6 @@ export class RemoteManager {
       this._cancelRetryTimer(state);
       this._cancelOpenAttempt(state);
       state.state = "disconnected";
-      this._rejectWaiters(state, new RemoteError("CANCELLED", "SSH reconnect was cancelled", {
-        connectionId: profileId,
-        workspaceId: binding.workspaceId,
-      }));
       this._emitLifecycle({ type: "disconnected", connectionId: profileId, manual: true });
     }
     return this._connectionStatus(binding, this.sessions.get(profileId), profileId);
@@ -2853,17 +2771,17 @@ export class RemoteManager {
 
   closeAll() {
     this.shuttingDown = true;
-    for (const [id, state] of this.states) {
+    const disposals = [
+      this.directoryPager.closeWhere(() => true),
+      this.logFollowers.closeWhere(() => true),
+    ];
+    for (const state of this.states.values()) {
       state.manualDisconnect = true;
       state.generation += 1;
       this._cancelRetryTimer(state);
       this._cancelOpenAttempt(state);
       state.state = "disconnected";
-      this._rejectWaiters(state, new RemoteError("CANCELLED", "Plugin is shutting down", {
-        connectionId: id,
-      }));
     }
-    const disposals = [];
     for (const session of [...this.sessions.values()]) {
       try {
         const disposal = this._disposeSession(session, { terminalState: "disconnected" });
@@ -2910,6 +2828,10 @@ export class RemoteManager {
           ? "reconnecting"
           : "disconnected";
     const view = {
+      policyMode: connection.policyMode || "workspace-write",
+      isDefault: connection.isDefault === true,
+      pinned: connection.pinned === true,
+      lastUsedAt: connection.lastUsedAt || null,
       id: connection.workspaceId || connection.id,
       workspaceId: connection.workspaceId || connection.id,
       connectionId: profileId,
@@ -2977,27 +2899,6 @@ export class RemoteManager {
       );
     }
     return view;
-  }
-
-  async inspectSshAlias(alias) {
-    const target = await resolveConnectionTarget(
-      { host: alias, useSshConfig: true },
-      {
-        resolveConfig: this.resolveConfig,
-        env: this.env,
-        home: this.home,
-        platform: this.platform,
-      },
-    );
-    return {
-      alias,
-      host: target.host,
-      port: target.port,
-      username: target.username,
-      identityFiles: target.identityFiles,
-      identitiesOnly: target.identitiesOnly === true,
-      usesAgent: Boolean(target.agent),
-    };
   }
 
   async browseDirectories(connectionId, remotePath = "~", { includeHidden = false } = {}) {
@@ -3092,78 +2993,6 @@ export class RemoteManager {
     }));
   }
 
-  async openAuxiliaryProcess(connectionId, { command, args = [], cwd = "." } = {}) {
-    if (
-      typeof command !== "string" ||
-      !command ||
-      command.length > 512 ||
-      command.includes("\0") ||
-      !Array.isArray(args) ||
-      args.length > 64 ||
-      args.some((value) => typeof value !== "string" || value.length > 1024 || value.includes("\0"))
-    ) {
-      throw new RemoteError("INVALID_ARGUMENT", "Auxiliary process command or arguments are invalid");
-    }
-    return this._withWorkspace(connectionId, async (session) => {
-      const target = await resolveSafePath(session.api, session.rootReal, cwd || ".", {
-        followFinal: true,
-        mustExist: true,
-      });
-      const stats = await session.api.stat(target.opPath);
-      if (!isDirectoryMode(stats.mode)) {
-        throw new RemoteError("NOT_A_DIRECTORY", "Auxiliary process cwd must be a directory", {
-          path: target.rel,
-        });
-      }
-      const platformInfo = await this._detectSessionPlatform(session);
-      if (platformInfo.platform !== "posix") {
-        throw new RemoteError(
-          "CAPABILITY_UNSUPPORTED",
-          "Auxiliary language-server processes currently require a POSIX remote host",
-          { capability: "auxiliaryProcess", platform: platformInfo.platform },
-        );
-      }
-      const plan = buildExecCommandPlan({
-        command,
-        args,
-        mode: "argv",
-        cwd: target.opPath,
-        platformInfo,
-      });
-      const stream = await new Promise((resolve, reject) => {
-        try {
-          session.client.exec(plan.command, {}, (error, channel) => {
-            if (error) reject(error);
-            else resolve(channel);
-          });
-        } catch (error) {
-          reject(error);
-        }
-      });
-      let closed = false;
-      return {
-        stream,
-        connectionId: session.connectionId,
-        workspaceId: session.workspaceId,
-        cwd: target.opPath,
-        close() {
-          if (closed) return;
-          closed = true;
-          try {
-            stream.end?.();
-          } catch {
-            // Channel may already be closed.
-          }
-          try {
-            stream.close?.();
-          } catch {
-            // Channel may already be closed.
-          }
-        },
-      };
-    });
-  }
-
   async trustHostKey(connectionId, fingerprint, { hopIndex, publicKey, keyType } = {}) {
     const binding = await this._binding(connectionId);
     const connection = binding.connection;
@@ -3194,7 +3023,7 @@ export class RemoteManager {
     };
   }
 
-  async listDirectory(connectionId, remotePath = ".", { includeHidden = false, signal } = {}) {
+  async listDirectory(connectionId, remotePath = ".", { includeHidden = false, signal, offset, limit, cursor } = {}) {
     return this._withWorkspace(connectionId, async (session) => {
       throwIfAborted(signal);
       const target = await resolveSafePath(session.api, session.rootReal, remotePath || ".", {
@@ -3207,6 +3036,20 @@ export class RemoteManager {
           path: target.rel,
         });
       }
+      const effectiveLimit = limit ?? (cursor ? 200 : undefined);
+      if (effectiveLimit && session.api.openDirectory && session.api.readDirectory) {
+        return this.directoryPager.read(
+          session,
+          target,
+          stats,
+          { limit: effectiveLimit, cursor, includeHidden, offset, signal, sort: compareEntries },
+          formatEntry,
+        );
+      }
+      if (cursor) {
+        throw new RemoteError("DIRECTORY_CURSOR_EXPIRED", "Directory cursor is not supported by this backend. Start a new listing.");
+      }
+      offset ??= 0;
       const listing = await session.api.readdir(target.opPath);
       const entries = [];
       for (const item of listing) {
@@ -3222,20 +3065,33 @@ export class RemoteManager {
         connectionId: session.connectionId,
         workspaceId: session.workspaceId,
         path: target.rel,
-        entries,
+        entries: limit ? entries.slice(offset, offset + limit) : entries,
         count: entries.length,
+        ...(limit ? { offset, nextOffset: Math.min(entries.length, offset + limit),
+          hasMore: offset + limit < entries.length, partial: offset > 0 || limit < entries.length } : {}),
       };
     });
   }
 
-  async statPath(connectionId, remotePath) {
+  async statPath(connectionId, remotePath, { includeRevision = false, signal } = {}) {
     return this._withWorkspace(connectionId, async (session) => {
       const target = await resolveSafePath(session.api, session.rootReal, remotePath, {
         followFinal: true,
         mustExist: true,
       });
       const stats = await session.api.stat(target.opPath);
+      let revision;
+      if (includeRevision && entryTypeFromMode(stats.mode) === "file") {
+        if (stats.size > MAX_FILE_BYTES) throw new RemoteError("FILE_TOO_LARGE", "File exceeds revision limit", { maxBytes: MAX_FILE_BYTES });
+        const digest = await hashRemoteFileChunks({ api: session.api, absolutePath: target.opPath,
+          maxBytes: MAX_FILE_BYTES + 1, signal, buffer: Buffer.allocUnsafe(65536) });
+        if (digest.limitReached || digest.bytesRead !== Number(stats.size)) {
+          throw new RemoteError("FILE_CHANGED", "File size changed during hashing");
+        }
+        revision = digest.revision;
+      }
       return {
+        ...(revision ? { revision } : {}),
         connectionId: session.connectionId,
         workspaceId: session.workspaceId,
         path: target.rel,
@@ -3250,7 +3106,7 @@ export class RemoteManager {
   async readFile(
     connectionId,
     remotePath,
-    { encoding = "utf8", maxBytes = DEFAULT_READ_BYTES, signal } = {},
+    { encoding = "utf8", maxBytes = DEFAULT_READ_BYTES, signal, window, lines } = {},
   ) {
     const normalizedEncoding = normalizeTextEncoding(encoding, { allowBase64: true });
     if (!Number.isInteger(maxBytes) || maxBytes < 1 || maxBytes > MAX_FILE_BYTES) {
@@ -3269,6 +3125,24 @@ export class RemoteManager {
         });
       }
       const size = Number(stats.size || 0);
+      if (lines && normalizedEncoding === "utf8") {
+        if (entryTypeFromMode(stats.mode) !== "file") throw new RemoteError("INVALID_ARGUMENT", "Line reads require regular files");
+        return { connectionId: session.connectionId, workspaceId: session.workspaceId, path: target.rel, size,
+          encoding: normalizedEncoding, mtimeMs: Number(stats.mtime || 0) * 1000,
+          ...await readLinePage(session.api, target.opPath, size, lines, maxBytes, signal) };
+      }
+      if (window) {
+        if (entryTypeFromMode(stats.mode) !== "file" ||
+            !["utf8", "base64"].includes(normalizedEncoding) ||
+            (window.tailLines !== undefined && normalizedEncoding !== "utf8")) {
+          throw new RemoteError("INVALID_ARGUMENT", "Window reads require a regular UTF-8 file or base64 bytes. Tail mode requires UTF-8.");
+        }
+        return {
+          connectionId: session.connectionId, workspaceId: session.workspaceId, path: target.rel,
+          encoding: normalizedEncoding,
+          ...await this.logFollowers.read(session, target, stats, { ...window, maxBytes, signal, encoding: normalizedEncoding }),
+        };
+      }
       if (size > maxBytes) {
         throw new RemoteError("FILE_TOO_LARGE", "Remote file exceeds the read size limit", {
           path: target.rel,
@@ -3465,95 +3339,11 @@ export class RemoteManager {
       throw new RemoteError("INVALID_ARGUMENT", "Use either replaceAll or count, not both");
     }
 
-    return this._withWorkspaceWrite(connectionId, async (session) => {
-      const prepared = await this._prepareTextMutation(session, remotePath, {
-        expectedRevision,
-        createParents: false,
-        encoding: normalizedEncoding,
-        signal,
-      });
-      if (!prepared.existingBytes) {
-        throw new RemoteError("NOT_FOUND", "Remote file does not exist and cannot be edited", {
-          path: prepared.target.rel,
-        });
-      }
-      const currentText = decodeTextBytes(prepared.existingBytes, normalizedEncoding);
-      const occurrenceIndexes = [];
-      for (
-        let index = currentText.indexOf(oldText);
-        index >= 0;
-        index = currentText.indexOf(oldText, index + oldText.length)
-      ) {
-        occurrenceIndexes.push(index);
-      }
-      const occurrenceCount = occurrenceIndexes.length;
-      if (occurrenceCount === 0) {
-        throw new RemoteError("MATCH_NOT_FOUND", "The literal oldText was not found in the remote file", {
-          path: prepared.target.rel,
-          occurrenceCount,
-        });
-      }
-      if (!replaceAll && count === undefined && occurrenceCount > 1) {
-        throw new RemoteError(
-          "MULTIPLE_MATCHES",
-          "The literal oldText matched multiple locations; provide more context, count, or replaceAll=true",
-          {
-            path: prepared.target.rel,
-            occurrenceCount,
-          },
-        );
-      }
-      const replacements = replaceAll
-        ? occurrenceCount
-        : count === undefined
-          ? 1
-          : Math.min(count, occurrenceCount);
-      let nextText = replaceAll ? currentText.split(oldText).join(newText) : currentText;
-      if (!replaceAll) {
-        for (let index = replacements - 1; index >= 0; index -= 1) {
-          const offset = occurrenceIndexes[index];
-          nextText = nextText.slice(0, offset) + newText + nextText.slice(offset + oldText.length);
-        }
-      }
-      const nextBytes = encodeTextBytes(nextText, normalizedEncoding);
-      if (nextBytes.length > MAX_FILE_BYTES) {
-        throw new RemoteError("FILE_TOO_LARGE", "Edited file exceeds the write size limit", {
-          path: prepared.target.rel,
-          size: nextBytes.length,
-          maxBytes: MAX_FILE_BYTES,
-        });
-      }
-      const changed = !nextBytes.equals(prepared.existingBytes);
-      throwIfAborted(signal);
-      if (changed) {
-        await atomicReplaceRemoteFile(
-          session.api,
-          prepared.target.opPath,
-          {
-            stats: prepared.existingStats,
-            bytes: prepared.existingBytes,
-          },
-          nextBytes,
-          { signal },
-        );
-      }
-      return {
-        connectionId: session.connectionId,
-        workspaceId: session.workspaceId,
-        path: prepared.target.rel,
-        size: nextBytes.length,
-        revision: sha256Hex(nextBytes),
-        previousRevision: prepared.currentRevision,
-        replacements,
-        changed,
-        encoding: normalizedEncoding,
-        textFormat: normalizedEncoding === "utf8" ? detectTextFormat(nextBytes) : null,
-        change: summarizeTextChange(currentText, nextText, {
-          beforeBytes: prepared.existingBytes.length,
-          afterBytes: nextBytes.length,
-        }),
-      };
-    });
+    const { steps, ...result } = await this.editFileBatch(connectionId, remotePath, {
+      replacements: [{ oldText, newText, replaceAll, count }], expectedRevision,
+      encoding: normalizedEncoding, signal,
+    }, true);
+    return result;
   }
 
   async editFileBatch(
@@ -3565,6 +3355,7 @@ export class RemoteManager {
       encoding = "utf8",
       signal,
     } = {},
+    single = false,
   ) {
     const normalizedEncoding = normalizeTextEncoding(encoding);
     for (const replacement of Array.isArray(replacements) ? replacements : []) {
@@ -3588,7 +3379,13 @@ export class RemoteManager {
         });
       }
       const currentText = decodeTextBytes(prepared.existingBytes, normalizedEncoding);
-      const result = applyLiteralEdits(currentText, replacements);
+      let result;
+      try {
+        result = applyLiteralEdits(currentText, replacements, { single });
+      } catch (error) {
+        if (single && error instanceof RemoteError) error.details = { ...error.details, path: prepared.target.rel };
+        throw error;
+      }
       const nextBytes = encodeTextBytes(result.text, normalizedEncoding);
       if (nextBytes.length > MAX_FILE_BYTES) {
         throw new RemoteError("FILE_TOO_LARGE", "Edited file exceeds the write size limit", {
@@ -3625,89 +3422,6 @@ export class RemoteManager {
         change: summarizeTextChange(currentText, result.text, {
           beforeBytes: prepared.existingBytes.length,
           afterBytes: nextBytes.length,
-        }),
-      };
-    });
-  }
-
-  async appendFile(
-    connectionId,
-    remotePath,
-    content,
-    {
-      expectedRevision,
-      createIfMissing = false,
-      createParents = false,
-      encoding = "utf8",
-      signal,
-    } = {},
-  ) {
-    if (typeof content !== "string" || !content || content.includes("\0")) {
-      throw new RemoteError("INVALID_ARGUMENT", "Append content must be a non-empty string without NUL bytes");
-    }
-    const normalizedEncoding = normalizeTextEncoding(encoding);
-    const contentBytes = encodeTextBytes(content, normalizedEncoding);
-    if (contentBytes.length > MAX_FILE_BYTES) {
-      throw new RemoteError("FILE_TOO_LARGE", "Append content exceeds the write size limit", {
-        size: contentBytes.length,
-        maxBytes: MAX_FILE_BYTES,
-      });
-    }
-
-    return this._withWorkspaceWrite(connectionId, async (session) => {
-      const prepared = await this._prepareTextMutation(session, remotePath, {
-        expectedRevision,
-        createParents: createIfMissing && createParents,
-        encoding: normalizedEncoding,
-        signal,
-      });
-      let nextBytes;
-      let created = false;
-      if (!prepared.existingBytes) {
-        if (!createIfMissing) {
-          throw new RemoteError(
-            "NOT_FOUND",
-            "Remote file does not exist; set createIfMissing=true to append by creating it",
-            { path: prepared.target.rel },
-          );
-        }
-        nextBytes = contentBytes;
-        created = true;
-      } else {
-        nextBytes = Buffer.concat([prepared.existingBytes, contentBytes]);
-      }
-      if (nextBytes.length > MAX_FILE_BYTES) {
-        throw new RemoteError("FILE_TOO_LARGE", "Appended file exceeds the write size limit", {
-          path: prepared.target.rel,
-          size: nextBytes.length,
-          maxBytes: MAX_FILE_BYTES,
-        });
-      }
-      throwIfAborted(signal);
-      await atomicReplaceRemoteFile(
-        session.api,
-        prepared.target.opPath,
-        {
-          stats: prepared.existingStats,
-          bytes: prepared.existingBytes,
-        },
-        nextBytes,
-        { signal },
-      );
-      return {
-        connectionId: session.connectionId,
-        workspaceId: session.workspaceId,
-        path: prepared.target.rel,
-        size: nextBytes.length,
-        revision: sha256Hex(nextBytes),
-        previousRevision: prepared.currentRevision,
-        appendedBytes: contentBytes.length,
-        created,
-        encoding: normalizedEncoding,
-        textFormat: normalizedEncoding === "utf8" ? detectTextFormat(nextBytes) : null,
-        change: summarizeBufferChange(prepared.existingBytes || Buffer.alloc(0), nextBytes, {
-          created,
-          hadBefore: Boolean(prepared.existingBytes),
         }),
       };
     });
@@ -4863,22 +4577,6 @@ export class RemoteManager {
     return readNow();
   }
 
-  async listTerminals(targetId) {
-    const binding = await this._binding(targetId);
-    const terminals = [...this.terminals.values()]
-      .filter((terminal) => terminal.workspaceId === binding.workspaceId)
-      .map((terminal) => ({
-        ...this._terminalView(terminal),
-        bufferedBytes: Number(terminal.bufferedBytes || 0),
-      }));
-    return {
-      connectionId: binding.connectionId,
-      workspaceId: binding.workspaceId,
-      terminals,
-      count: terminals.length,
-    };
-  }
-
   async writeTerminal(terminalId, data, { encoding = "base64" } = {}) {
     const terminal = this.terminals.get(terminalId);
     if (!terminal) throw new RemoteError("TERMINAL_NOT_FOUND", "Remote terminal was not found");
@@ -4995,6 +4693,8 @@ export class RemoteManager {
     const files = Array.isArray(options.files) ? options.files : [];
     const signature = JSON.stringify({
       directories: [...new Set(directories)].sort(),
+      metadataOnly: [...new Set(options.metadataOnly || [])].sort(),
+      directoryLimit: options.directoryLimit,
       files: [...new Set(files)].sort(),
     });
     return this.refreshScheduler.schedule(
@@ -5007,7 +4707,7 @@ export class RemoteManager {
 
   async _checkChanges(
     connectionId,
-    { directories = ["."], files = [] } = {},
+    { directories = ["."], files = [], metadataOnly = [], directoryLimit } = {},
     { signal } = {},
   ) {
     if (!Array.isArray(directories) || directories.length > 64) {
@@ -5024,6 +4724,13 @@ export class RemoteManager {
     }))];
     const directoryPaths = cleanPaths(directories);
     const filePaths = cleanPaths(files);
+    if (!Array.isArray(metadataOnly) || metadataOnly.length > 64) {
+      throw new RemoteError("INVALID_ARGUMENT", "metadataOnly must contain at most 64 paths");
+    }
+    const metadataOnlySet = new Set(cleanPaths(metadataOnly));
+    if (directoryLimit !== undefined && (!Number.isInteger(directoryLimit) || directoryLimit < 1 || directoryLimit > 2000)) {
+      throw new RemoteError("INVALID_ARGUMENT", "directoryLimit must be an integer between 1 and 2000");
+    }
     const checkedAtMs = this.now();
     const metrics = {
       sftpRequests: 0,
@@ -5226,7 +4933,25 @@ export class RemoteManager {
               path: target.rel,
             });
           }
-          const listing = await countedApi.readdir(target.opPath);
+          if (metadataOnlySet.has(directoryPath) || metadataOnlySet.has(target.rel)) {
+            directoryResults.push({ path: target.rel, exists: true, metadataOnly: true, mtimeMs: Number(stats.mtime || 0) * 1000 });
+            continue;
+          }
+          let listing;
+          if (directoryLimit && session.api.openDirectory && session.api.readDirectory) {
+            // Refreshes are coalesced. Never hand a single-use cursor to multiple clients.
+            const page = await this.directoryPager.read(
+              { api: countedApi, connectionId: session.connectionId, workspaceId: session.workspaceId }, target, stats,
+              { limit: directoryLimit, includeHidden: true, signal, probe: true }, item => item,
+            );
+            if (page.hasMore) {
+              directoryResults.push({ path: target.rel, exists: true, metadataOnly: true,
+                reload: true, mtimeMs: page.directoryMtimeMs });
+              changed = true;
+              continue;
+            }
+            listing = page.entries;
+          } else listing = await countedApi.readdir(target.opPath);
           const entries = [];
           const entryPlans = [];
           for (const item of listing) {
@@ -5348,510 +5073,8 @@ export class RemoteManager {
     });
   }
 
-  async search(
-    connectionId,
-    query,
-    {
-      path: searchPath = ".",
-      mode = "both",
-      caseSensitive = false,
-      patternSyntax = "literal",
-      glob = null,
-      contextLines = 0,
-      includeHidden = false,
-      maxResults = 50,
-      maxDepth = 8,
-      maxFileBytes = DEFAULT_SEARCH_FILE_BYTES,
-      maxEntries = DEFAULT_SEARCH_ENTRIES,
-      maxContentBytes = DEFAULT_SEARCH_CONTENT_BYTES,
-      contentConcurrency = this.maxSearchConcurrency,
-      offset = 0,
-      ignorePatterns = [],
-      useDefaultIgnores = true,
-      useShellTools = true,
-      maxDurationMs = 15000,
-      onProgress = null,
-      signal,
-    } = {},
-  ) {
-    if (typeof query !== "string" || !query.trim() || query.length > 200) {
-      throw new RemoteError("INVALID_ARGUMENT", "Search query must be 1 to 200 characters");
-    }
-    if (!["names", "content", "both"].includes(mode)) {
-      throw new RemoteError("INVALID_ARGUMENT", "Search mode must be names, content, or both");
-    }
-    if (!Number.isInteger(maxResults) || maxResults < 1 || maxResults > 200) {
-      throw new RemoteError("INVALID_ARGUMENT", "maxResults must be between 1 and 200");
-    }
-    if (!Number.isInteger(maxDepth) || maxDepth < 1 || maxDepth > 20) {
-      throw new RemoteError("INVALID_ARGUMENT", "maxDepth must be between 1 and 20");
-    }
-    if (!Number.isInteger(maxFileBytes) || maxFileBytes < 1 || maxFileBytes > MAX_SEARCH_FILE_BYTES) {
-      throw new RemoteError("INVALID_ARGUMENT", `maxFileBytes must be between 1 and ${MAX_SEARCH_FILE_BYTES}`);
-    }
-    if (!Number.isInteger(maxEntries) || maxEntries < 1 || maxEntries > MAX_SEARCH_ENTRIES) {
-      throw new RemoteError("INVALID_ARGUMENT", `maxEntries must be between 1 and ${MAX_SEARCH_ENTRIES}`);
-    }
-    if (!Number.isInteger(maxContentBytes) || maxContentBytes < 1 || maxContentBytes > MAX_SEARCH_CONTENT_BYTES) {
-      throw new RemoteError("INVALID_ARGUMENT", `maxContentBytes must be between 1 and ${MAX_SEARCH_CONTENT_BYTES}`);
-    }
-    if (!Number.isInteger(contentConcurrency) || contentConcurrency < 1 || contentConcurrency > HARD_MAX_SEARCH_CONCURRENCY) {
-      throw new RemoteError(
-        "INVALID_ARGUMENT",
-        `contentConcurrency must be between 1 and ${HARD_MAX_SEARCH_CONCURRENCY}`,
-      );
-    }
-    const effectiveContentConcurrency = Math.min(
-      this.maxSearchConcurrency,
-      contentConcurrency,
-    );
-    if (!Number.isInteger(offset) || offset < 0 || offset > 10000) {
-      throw new RemoteError("INVALID_ARGUMENT", "Search offset must be between 0 and 10000");
-    }
-    if (
-      !Array.isArray(ignorePatterns) ||
-      ignorePatterns.length > MAX_SEARCH_IGNORE_PATTERNS ||
-      ignorePatterns.some((pattern) =>
-        typeof pattern !== "string" ||
-        !pattern.trim() ||
-        pattern.length > 240 ||
-        pattern.includes("\0"))
-    ) {
-      throw new RemoteError(
-        "INVALID_ARGUMENT",
-        `ignorePatterns must contain at most ${MAX_SEARCH_IGNORE_PATTERNS} non-empty patterns without NUL bytes`,
-      );
-    }
-    if (!Number.isInteger(maxDurationMs) || maxDurationMs < 1000 || maxDurationMs > 120000) {
-      throw new RemoteError("INVALID_ARGUMENT", "maxDurationMs must be between 1000 and 120000");
-    }
-    if (!["literal", "regex"].includes(patternSyntax)) {
-      throw new RemoteError("INVALID_ARGUMENT", "patternSyntax must be literal or regex");
-    }
-    if (!Number.isInteger(contextLines) || contextLines < 0 || contextLines > 10) {
-      throw new RemoteError("INVALID_ARGUMENT", "contextLines must be between 0 and 10");
-    }
-    if (
-      glob !== null
-      && (
-        typeof glob !== "string"
-        || !glob
-        || glob.length > 240
-        || glob.includes("\0")
-      )
-    ) {
-      throw new RemoteError(
-        "INVALID_ARGUMENT",
-        "Search glob must be a non-empty string of at most 240 characters without NUL bytes",
-      );
-    }
-    const contentMatcher = compileSearchMatcher({
-      query,
-      useRegex: patternSyntax === "regex",
-      caseSensitive,
-    });
-    const globMatcher = glob === null ? null : compileNameGlob(glob);
-    const matchers = [
-      ...(useDefaultIgnores === false ? [] : DEFAULT_SEARCH_IGNORE_PATTERNS),
-      ...ignorePatterns,
-    ].map(compileSearchIgnore);
-
-    return this._withWorkspace(connectionId, async (session) => {
-      throwIfAborted(signal);
-      const start = await resolveSafePath(session.api, session.rootReal, searchPath || ".", {
-        followFinal: true,
-        mustExist: true,
-      });
-      const startingStats = await session.api.stat(start.opPath);
-      if (!isDirectoryMode(startingStats.mode)) {
-        throw new RemoteError("NOT_A_DIRECTORY", "Search path must be a directory", {
-          path: start.rel,
-        });
-      }
-      if (session.rootReal === "/" && start.rel === ".") {
-        throw new RemoteError(
-          "SEARCH_SCOPE_TOO_BROAD",
-          "Refusing to recursively search an entire filesystem root; select a project directory first",
-          { path: start.rel, root: session.rootReal },
-        );
-      }
-      if (isProtectedSearchPath(start.opPath)) {
-        throw new RemoteError(
-          "SEARCH_PATH_PROTECTED",
-          "This operating-system directory is protected from recursive content search",
-          { path: start.rel },
-        );
-      }
-
-      if (useShellTools && mode === "content" && contextLines === 0 && offset === 0) {
-        const platformInfo = await this._detectSessionPlatform(session);
-        if (platformInfo.platform === "posix") {
-          const startedAtMs = this.now();
-          const args = buildRipgrepArgs({
-            query,
-            patternSyntax,
-            caseSensitive,
-            glob,
-            includeHidden,
-            ignorePatterns,
-            useDefaultIgnores,
-            maxFileBytes,
-            maxResults,
-          });
-          try {
-            const result = await this.exec(connectionId, "rg", {
-              mode: "argv",
-              args,
-              cwd: start.rel,
-              timeoutMs: maxDurationMs,
-              maxOutputBytes: Math.min(2 * 1024 * 1024, maxContentBytes),
-              signal,
-            });
-            if (result.cancelled) {
-              throw new RemoteError("CANCELLED", "Remote search was cancelled");
-            }
-            if (result.connectionLost) {
-              throw new RemoteError("SSH_CONNECTION_LOST", result.failureReason || "SSH connection was lost");
-            }
-            const stdout = String(result.stdout || "");
-            const stderr = String(result.stderr || "");
-            const parsed = parseRipgrepJsonLines(stdout, start.rel, {
-              allowPartial: result.timedOut === true || result.outputTruncated === true,
-            });
-            if (parsed.valid && (result.exitCode === 0 || result.timedOut)) {
-              return shellSearchResult({
-                connectionId: session.connectionId,
-                workspaceId: session.workspaceId,
-                query,
-                patternSyntax,
-                glob,
-                path: start.rel,
-                matches: parsed.matches,
-                maxResults,
-                durationMs: Math.max(0, this.now() - startedAtMs),
-                partial: result.timedOut === true || result.outputTruncated === true,
-                truncatedReasons: result.timedOut
-                  ? ["time-budget"]
-                  : result.outputTruncated
-                    ? ["shell-output-limit"]
-                    : [],
-                stderr,
-              });
-            }
-            if (result.exitCode === 1 && !stdout.trim() && !stderr.trim()) {
-              return shellSearchResult({
-                connectionId: session.connectionId,
-                workspaceId: session.workspaceId,
-                query,
-                patternSyntax,
-                glob,
-                path: start.rel,
-                matches: [],
-                maxResults,
-                durationMs: Math.max(0, this.now() - startedAtMs),
-              });
-            }
-          } catch (error) {
-            if (
-              error?.code === "CANCELLED" ||
-              error?.code === "SSH_CONNECTION_LOST" ||
-              signal?.aborted
-            ) {
-              throw error;
-            }
-            // Fall back to bounded SFTP search when rg is unavailable or does not
-            // understand a JS-compatible regular expression.
-          }
-        }
-      }
-
-      const matches = [];
-      const scanned = {
-        directories: 0,
-        files: 0,
-        contentBytes: 0,
-        entries: 0,
-        ignored: 0,
-        unreadableFiles: 0,
-        unreadableDirectories: 0,
-      };
-      const limits = new Set();
-      const startedAtMs = this.now();
-      const deadlineAtMs = startedAtMs + maxDurationMs;
-      const timeBudgetExhausted = () => this.now() >= deadlineAtMs;
-      let seenMatches = 0;
-      let pendingYield = 0;
-      let reservedContentBytes = 0;
-      const budgetWaiters = new Set();
-      const notifyBudgetWaiters = () => {
-        for (const wake of [...budgetWaiters]) wake();
-      };
-      const waitForContentBudget = () => new Promise((resolve, reject) => {
-        const wake = () => {
-          budgetWaiters.delete(wake);
-          signal?.removeEventListener?.("abort", onAbort);
-          resolve();
-        };
-        const onAbort = () => {
-          budgetWaiters.delete(wake);
-          signal?.removeEventListener?.("abort", onAbort);
-          reject(new RemoteError("CANCELLED", "Remote search was cancelled"));
-        };
-        budgetWaiters.add(wake);
-        signal?.addEventListener?.("abort", onAbort, { once: true });
-        if (signal?.aborted) onAbort();
-      });
-      const acquireContentBudget = async (maximumBytes) => {
-        for (;;) {
-          throwIfAborted(signal);
-          if (timeBudgetExhausted()) {
-            limits.add("time-budget");
-            return 0;
-          }
-          const available = maxContentBytes - scanned.contentBytes - reservedContentBytes;
-          if (available > 0) {
-            const reserved = Math.min(maximumBytes, available);
-            reservedContentBytes += reserved;
-            return reserved;
-          }
-          if (scanned.contentBytes >= maxContentBytes) {
-            limits.add("content-budget");
-            return 0;
-          }
-          await waitForContentBudget();
-        }
-      };
-      let queue = [{ abs: start.opPath, rel: start.rel, depth: 0 }];
-      let queueHead = 0;
-      const progress = (phase = "searching") => {
-        if (typeof onProgress !== "function") return;
-        try {
-          onProgress({
-            phase,
-            matches: seenMatches,
-            returned: matches.length,
-            partialMatches: matches.map((match) => ({ ...match })),
-            offset,
-            scanned: { ...scanned },
-            truncatedReasons: [...limits],
-            durationMs: Math.max(0, this.now() - startedAtMs),
-          });
-        } catch {
-          // A progress observer must not be able to break the search operation.
-        }
-      };
-      const addMatch = (match) => {
-        if (seenMatches >= offset && matches.length < maxResults) matches.push(match);
-        seenMatches += 1;
-      };
-
-      while (
-        queueHead < queue.length &&
-        matches.length < maxResults &&
-        scanned.entries < maxEntries &&
-        !limits.has("time-budget")
-      ) {
-        throwIfAborted(signal);
-        if (timeBudgetExhausted()) {
-          limits.add("time-budget");
-          break;
-        }
-        if (pendingYield >= 64) {
-          pendingYield = 0;
-          await new Promise((resolve) => setImmediate(resolve));
-          throwIfAborted(signal);
-        }
-        const directory = queue[queueHead];
-        queueHead += 1;
-        queue[queueHead - 1] = null;
-        if (queueHead > 2048 && queueHead * 2 >= queue.length) {
-          queue = queue.slice(queueHead);
-          queueHead = 0;
-        }
-        scanned.directories += 1;
-        let listing;
-        try {
-          listing = await session.api.readdir(directory.abs);
-        } catch (error) {
-          if (signal?.aborted) throw new RemoteError("CANCELLED", "Remote search was cancelled");
-          const mapped = error instanceof RemoteError ? error : mapSftpError(error, directory.abs);
-          if (mapped.code !== "NOT_FOUND") {
-            scanned.unreadableDirectories += 1;
-            limits.add("directory-unreadable");
-          }
-          continue;
-        }
-        listing.sort((left, right) => left.filename.localeCompare(right.filename));
-
-        const contentTasks = [];
-        for (const item of listing) {
-          if (matches.length >= maxResults) {
-            limits.add("result-limit");
-            break;
-          }
-          if (scanned.entries >= maxEntries) {
-            limits.add("entry-budget");
-            break;
-          }
-          if (timeBudgetExhausted()) {
-            limits.add("time-budget");
-            break;
-          }
-          pendingYield += 1;
-          const name = item.filename;
-          if (!name || name === "." || name === ".." || name.includes("/") || name.includes("\0")) continue;
-          if (!includeHidden && name.startsWith(".")) continue;
-          const type = entryTypeFromMode(item.attrs?.mode, item.longname);
-          if (type === "symlink") continue;
-          scanned.entries += 1;
-          const childRel = directory.rel === "." ? name : posix.join(directory.rel, name);
-          const childAbs = posix.join(directory.abs, name);
-          if (!isWithinRoot(session.rootReal, childAbs)) continue;
-          if (type === "directory" && isProtectedSearchPath(childAbs)) {
-            scanned.ignored += 1;
-            continue;
-          }
-          if (matchers.some((matcher) => matcher(childRel, name))) {
-            scanned.ignored += 1;
-            continue;
-          }
-
-          if (type === "directory") {
-            if (directory.depth < maxDepth - 1) {
-              queue.push({ abs: childAbs, rel: childRel, depth: directory.depth + 1 });
-            } else {
-              limits.add("depth-limit");
-            }
-            continue;
-          }
-          if (type !== "file") continue;
-          if (globMatcher && !globMatcher(name)) continue;
-          scanned.files += 1;
-
-          if (mode !== "content") {
-            if (contentMatcher.test(name)) {
-              addMatch({ path: childRel, type: "name", name, entryType: type });
-              if (matches.length >= maxResults) {
-                limits.add("result-limit");
-                break;
-              }
-            }
-          }
-
-          const size = Number(item.attrs?.size || 0);
-          if (mode !== "names") {
-            if (size > maxFileBytes) {
-              limits.add("file-size-limit");
-              continue;
-            }
-            contentTasks.push({ childAbs, childRel });
-          }
-          if (pendingYield % 16 === 0) progress();
-        }
-        if (contentTasks.length) {
-          const outcomes = await runBounded(
-            contentTasks,
-            { concurrency: effectiveContentConcurrency, signal },
-            async (task) => {
-              throwIfAborted(signal);
-              if (matches.length >= maxResults) {
-                limits.add("result-limit");
-                return null;
-              }
-              if (limits.has("time-budget") || timeBudgetExhausted()) {
-                limits.add("time-budget");
-                return null;
-              }
-              const readLimit = await acquireContentBudget(maxFileBytes);
-              if (!readLimit) return null;
-              try {
-                throwIfAborted(signal);
-                const result = await searchFileContent({
-                  api: session.api,
-                  absolutePath: task.childAbs,
-                  maxBytes: readLimit,
-                  matcher: contentMatcher,
-                  contextLines,
-                  maxEntries: maxResults,
-                  signal,
-                  deadlineAtMs,
-                  now: () => this.now(),
-                });
-                scanned.contentBytes += result.bytesRead;
-                if (result.timeBudgetReached) limits.add("time-budget");
-                if (result.limitReached) {
-                  limits.add(readLimit < maxFileBytes
-                    ? "content-budget"
-                    : "file-size-limit");
-                }
-                if (result.lineTruncated) limits.add("regex-line-length-limit");
-                if (result.resultLimitReached) limits.add("result-limit");
-                return { task, result };
-              } catch (error) {
-                if (signal?.aborted || error?.code === "CANCELLED") {
-                  throw new RemoteError("CANCELLED", "Remote search was cancelled");
-                }
-                const mapped = error instanceof RemoteError ? error : mapSftpError(error, task.childAbs);
-                if (mapped.code !== "NOT_FOUND") {
-                  scanned.unreadableFiles += 1;
-                  limits.add("read-error");
-                }
-                return null;
-              } finally {
-                reservedContentBytes = Math.max(0, reservedContentBytes - readLimit);
-                notifyBudgetWaiters();
-              }
-            },
-          );
-          for (const outcome of outcomes) {
-            if (!outcome?.result?.matches?.length) continue;
-            for (const match of outcome.result.matches) {
-              if (matches.length >= maxResults) {
-                limits.add("result-limit");
-                break;
-              }
-              addMatch({
-                path: outcome.task.childRel,
-                type: "content",
-                line: match.line,
-                snippet: match.snippet,
-                context: match.context === true,
-              });
-              if (matches.length >= maxResults) limits.add("result-limit");
-            }
-          }
-          progress();
-        }
-      }
-      const pendingDirectories = queue.length - queueHead;
-      if (pendingDirectories > 0) limits.add("pending-queue");
-      if (matches.length >= maxResults) limits.add("result-limit");
-      if (scanned.entries >= maxEntries) limits.add("entry-budget");
-      progress("complete");
-      const budgetReasons = [...limits].filter((reason) =>
-        !["result-limit", "pending-queue"].includes(reason));
-      const truncated = limits.size > 0 || pendingDirectories > 0 || seenMatches > offset + matches.length;
-      return {
-        connectionId: session.connectionId,
-        workspaceId: session.workspaceId,
-        query,
-        patternSyntax,
-        glob,
-        contextLines,
-        path: start.rel,
-        matches: matches.slice(0, maxResults),
-        count: Math.min(matches.length, maxResults),
-        truncated,
-        partial: budgetReasons.length > 0 || pendingDirectories > 0,
-        hasMore: truncated,
-        matchedCount: seenMatches,
-        offset,
-        truncatedReasons: [...limits],
-        durationMs: Math.max(0, this.now() - startedAtMs),
-        scanned,
-        contentConcurrency: effectiveContentConcurrency,
-      };
-    });
+  async search(connectionId, query, options) {
+    return searchWorkspace(this, connectionId, query, options);
   }
 }
 
@@ -5879,31 +5102,6 @@ function compareEntries(left, right) {
   if (left.type === "directory" && right.type !== "directory") return -1;
   if (left.type !== "directory" && right.type === "directory") return 1;
   return left.name.localeCompare(right.name, undefined, { numeric: true, sensitivity: "base" });
-}
-
-function compileSearchIgnore(pattern) {
-  const normalized = String(pattern).trim().replaceAll("\\", "/").replace(/^\.\//u, "");
-  const pathPattern = normalized.includes("/");
-  let expression = "";
-  for (let index = 0; index < normalized.length; index += 1) {
-    const character = normalized[index];
-    if (character === "*") {
-      if (normalized[index + 1] === "*") {
-        expression += ".*";
-        index += 1;
-      } else {
-        expression += "[^/]*";
-      }
-    } else if (character === "?") {
-      expression += "[^/]";
-    } else if ("\\.^$+{}()|[]".includes(character)) {
-      expression += `\\${character}`;
-    } else {
-      expression += character;
-    }
-  }
-  const matcher = new RegExp(`^${expression}$`, "iu");
-  return (relativePath, name) => matcher.test(pathPattern ? relativePath : name);
 }
 
 async function lstatMaybeApi(api, remotePath) {

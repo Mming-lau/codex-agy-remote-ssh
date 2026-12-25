@@ -1,7 +1,9 @@
 import { randomUUID } from "node:crypto";
+import { StringDecoder } from "node:string_decoder";
 import { RemoteError } from "./errors.mjs";
 import { normalizeWaitTimeout, waitForPromise } from "./task-wait.mjs";
 
+const terminalStates = new Set(["completed", "failed", "cancelled", "timedOut", "connectionLost"]);
 const MAX_JOBS = 50;
 const MAX_RUNNING_JOBS = 12;
 const DEFAULT_MAX_LOG_BYTES = 2 * 1024 * 1024;
@@ -104,7 +106,7 @@ class OutputRing {
     };
   }
 
-  read({ afterOffset, maxBytes, encoding }) {
+  read({ afterOffset, maxBytes, encoding, terminal }) {
     if (afterOffset > this.totalBytes) {
       throw new RemoteError(
         "EXEC_LOG_OFFSET_OUT_OF_RANGE",
@@ -120,6 +122,10 @@ class OutputRing {
     const effectiveOffset = Math.max(afterOffset, startOffset);
     const missedBytes = Math.max(0, startOffset - afterOffset);
     const entries = [];
+    // A cursor is shared by stdout and stderr. Advance only to a byte where
+    // both stream decoders are clear, including across interleaved SSH packets.
+    const decoders = encoding === "utf8" ? { stdout: new StringDecoder(), stderr: new StringDecoder() } : null;
+    let safe = effectiveOffset;
     let cursor = effectiveOffset;
     let consumed = 0;
     for (let index = this.chunkHead; index < this.chunks.length; index += 1) {
@@ -136,15 +142,38 @@ class OutputRing {
         stream: chunk.stream,
         offset: cursor,
         bytes: slice.length,
-        data: encoding === "base64" ? slice.toString("base64") : slice.toString("utf8"),
+        data: decoders ? decoders[chunk.stream].write(slice) : slice.toString("base64"),
       });
       cursor += take;
       consumed += take;
+      if (decoders) {
+        const current = decoders[chunk.stream];
+        const other = chunk.stream === "stdout" ? decoders.stderr : decoders.stdout;
+        const pending = current.lastNeed ? current.lastTotal - current.lastNeed : 0;
+        if (!other.lastNeed && pending <= take) safe = cursor - pending;
+      }
+    }
+    const pendingUtf8 = decoders && safe < cursor && cursor === this.totalBytes && !terminal;
+    if (decoders && safe < cursor) {
+      if (terminal && cursor === this.totalBytes) {
+        for (const stream of ["stdout", "stderr"]) {
+          const suffix = decoders[stream].end();
+          if (suffix) entries.findLast(item => item.stream === stream).data += suffix;
+        }
+      } else {
+        if (safe === effectiveOffset && !pendingUtf8) {
+          throw new RemoteError("UTF8_WINDOW_TOO_SMALL", "Increase maxBytes or use base64 for split streams");
+        }
+        while (entries.length && entries.at(-1).offset >= safe) entries.pop();
+        if (entries.length) entries.at(-1).bytes = safe - entries.at(-1).offset;
+        cursor = safe;
+      }
     }
     return {
       entries,
       nextOffset: cursor,
-      hasMore: cursor < this.totalBytes,
+      ...(pendingUtf8 ? { pendingUtf8: true } : {}),
+      hasMore: !pendingUtf8 && cursor < this.totalBytes,
       missedBytes,
       truncated: missedBytes > 0,
       log: this.view(),
@@ -209,6 +238,8 @@ export class ExecJobService {
       connectionId: null,
       workspaceId: targetId,
       command: String(command),
+      label: options.label?.trim() || "",
+      canRepeat: !Object.keys(options.env || {}).length,
       args: Array.isArray(options.args) ? [...options.args] : [],
       mode: options.mode || "shell",
       pty: options.pty === true,
@@ -296,7 +327,6 @@ export class ExecJobService {
   } = {}) {
     const timeout = normalizeWaitTimeout(timeoutMs);
     const job = this._job(targetId, jobId);
-    const terminalStates = new Set(["completed", "failed", "cancelled", "timedOut", "connectionLost"]);
     if (terminalStates.has(job.state) || !job.promise) {
       return {
         job: this._view(job),
@@ -332,7 +362,7 @@ export class ExecJobService {
     if (!["utf8", "base64"].includes(encoding)) {
       throw new RemoteError("INVALID_ARGUMENT", "encoding must be utf8 or base64");
     }
-    const page = job.log.read({ afterOffset, maxBytes, encoding });
+    const page = job.log.read({ afterOffset, maxBytes, encoding, terminal: terminalStates.has(job.state) });
     return {
       execId: job.id,
       workspaceId: job.workspaceId,
@@ -346,18 +376,31 @@ export class ExecJobService {
 
   cancel(targetId, jobId) {
     const job = this._job(targetId, jobId);
+    this._cancel(job);
+    return this._view(job);
+  }
+
+  _cancel(job) {
     if (["starting", "running", "cancelling"].includes(job.state)) {
       job.cancelRequested = true;
       job.state = "cancelling";
       job.controller.abort();
     }
-    return this._view(job);
+  }
+
+  forget(targetId, jobId) {
+    const job = this._job(targetId, jobId);
+    if (job.workspaceId !== targetId || this.running.has(jobId) || job.finishedAt == null) {
+      throw new RemoteError("INVALID_ARGUMENT", "Only finished jobs in this workspace can be removed");
+    }
+    this._remove(job);
+    return { workspaceId: targetId, execId: jobId, removed: true };
   }
 
   list(targetId) {
     const jobs = [...this.jobs.values()]
       .filter((job) =>
-        job.workspaceId === targetId || job.connectionId === targetId,
+        job.workspaceId === targetId,
       )
       .sort((left, right) => right.createdAt - left.createdAt)
       .map((job) => this._view(job));
@@ -372,21 +415,13 @@ export class ExecJobService {
   abortWorkspace(workspaceId) {
     for (const job of [...this.jobs.values()]) {
       if (job.workspaceId !== workspaceId) continue;
-      if (["starting", "running", "cancelling"].includes(job.state)) {
-        job.cancelRequested = true;
-        job.state = "cancelling";
-        job.controller.abort();
-      }
+      this._cancel(job);
       this._remove(job);
     }
   }
 
   close() {
-    for (const job of this.jobs.values()) {
-      if (!["starting", "running", "cancelling"].includes(job.state)) continue;
-      job.cancelRequested = true;
-      job.controller.abort();
-    }
+    for (const job of this.jobs.values()) this._cancel(job);
     this.jobs.clear();
     this.running.clear();
     this.totalRetainedLogBytes = 0;
@@ -463,11 +498,7 @@ export class ExecJobService {
     if (!job) throw new RemoteError("EXEC_JOB_NOT_FOUND", "Remote command job was not found", {
       execId: jobId,
     });
-    if (
-      targetId &&
-      job.workspaceId !== targetId &&
-      job.connectionId !== targetId
-    ) {
+    if (targetId && job.workspaceId !== targetId) {
       throw new RemoteError(
         "EXEC_JOB_WORKSPACE_MISMATCH",
         "The remote command job belongs to a different workspace or connection",
@@ -487,6 +518,8 @@ export class ExecJobService {
       execId: job.id,
       connectionId: job.connectionId,
       workspaceId: job.workspaceId,
+      label: job.label,
+      canRepeat: job.canRepeat,
       command: job.command,
       args: [...job.args],
       mode: job.mode,

@@ -642,33 +642,6 @@ export class SecureCredentialStore {
     });
   }
 
-  async clearAll() {
-    return this._serialize(async () => {
-      const index = await this._readIndex();
-      const removed = Object.keys(index.slots).length;
-      if (this.platform === "linux" && !this.provider) {
-        for (const id of Object.keys(index.slots)) {
-          await spawnCapture("secret-tool", [
-            "clear",
-            "service",
-            "remote-ssh-workbench",
-            "slot",
-            id,
-          ], { env: this.env }).catch(() => {});
-        }
-      }
-      if (this.platform === "win32" && !this.provider) {
-        for (const id of Object.keys(index.slots)) {
-          await this._windowsCredential("delete", {
-            target: `RemoteSSHWorkbench/${id}`,
-          }).catch(() => {});
-        }
-      }
-      await fs.rm(this.directory, { recursive: true, force: true });
-      return { removed };
-    });
-  }
-
   async listMetadata() {
     const index = await this._readIndex();
     return Object.entries(index.slots).map(([id, slot]) => ({ id, ...slot }));

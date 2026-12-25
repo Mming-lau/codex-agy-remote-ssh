@@ -47,20 +47,3 @@ export function cleanString(value, maxLength = 4096) {
   if (!trimmed || trimmed.length > maxLength) return null;
   return trimmed;
 }
-
-export function mapLimit(items, limit, mapper) {
-  const results = new Array(items.length);
-  let nextIndex = 0;
-
-  async function worker() {
-    while (true) {
-      const index = nextIndex++;
-      if (index >= items.length) return;
-      results[index] = await mapper(items[index], index);
-    }
-  }
-
-  return Promise.all(
-    Array.from({ length: Math.min(limit, items.length) }, () => worker()),
-  ).then(() => results);
-}

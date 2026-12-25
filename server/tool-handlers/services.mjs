@@ -93,8 +93,6 @@ export const SERVICE_TOOL_HANDLERS = Object.freeze({
       limit: input.limit ?? 50,
       offset: input.offset ?? 0,
     }),
-  remote_memory_read: async ({ runtime, input, request }) =>
-    runtime.memory.read(request.targetId, input.memoryId),
   remote_memory_update: async ({ runtime, input, request }) =>
     runtime.memory.update(request.targetId, input.memoryId, {
       title: input.title,
@@ -108,12 +106,9 @@ export const SERVICE_TOOL_HANDLERS = Object.freeze({
   remote_memory_peer_import: async ({ runtime, input }) =>
     runtime.memory.importBundle(input.bundle, { resolve: input.resolve || "abort" }),
 
-  remote_skill_list: async ({ runtime, input, request }) =>
-    runtime.skills.list(request.targetId, { includeResources: input.includeResources === true }),
+  remote_skill_list: ({ runtime, request }) => runtime.skills.list(request.targetId),
   remote_skill_read: async ({ runtime, input, request }) =>
     runtime.skills.read(request.targetId, input.path),
-  remote_skill_resource: async ({ runtime, input, request }) =>
-    runtime.skills.readResource(request.targetId, input.path, input.resource),
   remote_skill_trust: async ({ runtime, input, request }) =>
     runtime.skills.trust(request.targetId, input.path, {
       trusted: input.trusted === true,
@@ -129,11 +124,6 @@ export const SERVICE_TOOL_HANDLERS = Object.freeze({
     }),
   remote_diagnostics_health: async ({ runtime, request }) =>
     runtime.diagnostics.health(request.targetId),
-  remote_audit_list: async ({ runtime, input }) => runtime.audit.list({
-    limit: input.limit ?? 100,
-    offset: input.offset ?? 0,
-    event: input.event || null,
-  }),
   remote_audit_tail: async ({ runtime, input }) => runtime.audit.tail({
     limit: input.limit ?? 100,
     event: input.event || null,

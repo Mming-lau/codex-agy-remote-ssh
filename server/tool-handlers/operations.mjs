@@ -160,27 +160,6 @@ const transferCancel = ({ runtime, input, request }) => {
   return runtime.transfers.cancel(input.transferId);
 };
 
-const transferStatus = async ({ runtime, input, request }) => {
-  if (input.transferId) {
-    validateTransferWorkspace(runtime, request.targetId, input.transferId);
-    return runtime.transfers.status(input.transferId);
-  }
-  await runtime.transfers.cleanupPending(request.targetId);
-  const transfers = runtime.transfers.list({ workspaceId: request.targetId });
-  return { workspaceId: request.targetId, transfers, count: transfers.length };
-};
-
-const transferList = async ({ runtime, request }) => {
-  const binding = await runtime.store.getConnectionForWorkspace(request.targetId);
-  const transfers = runtime.transfers.list({ workspaceId: binding.workspaceId });
-  return {
-    connectionId: binding.connectionId,
-    workspaceId: binding.workspaceId,
-    transfers,
-    count: transfers.length,
-  };
-};
-
 export const OPERATION_TOOL_HANDLERS = defineHandlers([
   ["remote_mirror_create", mirrorCreate],
   ["remote_mirror_status", mirrorStatus],
@@ -202,6 +181,4 @@ export const OPERATION_TOOL_HANDLERS = defineHandlers([
   ["remote_transfer_download_read", transferDownloadRead],
   ["remote_transfer_download_finish", transferDownloadFinish],
   ["remote_transfer_cancel", transferCancel],
-  ["remote_transfer_status", transferStatus],
-  ["remote_transfer_list", transferList],
 ]);

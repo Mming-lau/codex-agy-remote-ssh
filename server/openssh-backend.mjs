@@ -108,12 +108,6 @@ function isMuxUnsupported(cause) {
   return /getsockname failed:\s*not a socket|muxserver_listen|multiplexing.*not supported|controlmaster.*not supported|control socket.*not supported|controlpath.*too long/iu.test(cause);
 }
 
-function bounds(value, minimum, maximum, fallback) {
-  const number = Number(value);
-  if (!Number.isInteger(number)) return fallback;
-  return Math.min(maximum, Math.max(minimum, number));
-}
-
 export function isPosixPtyPath(value) {
   return typeof value === "string" && value.length <= 128 && POSIX_PTY_PATH.test(value);
 }

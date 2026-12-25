@@ -4,7 +4,7 @@ export const MAX_BATCH_REPLACEMENTS = 64;
 export const MAX_REPLACEMENT_TEXT_CHARS = 2 * 1024 * 1024;
 export const MAX_BATCH_OUTPUT_CHARS = 10 * 1024 * 1024;
 
-function validateReplacement(replacement, index) {
+function validateReplacement(replacement, index, maxChars) {
   if (!replacement || typeof replacement !== "object" || Array.isArray(replacement)) {
     throw new RemoteError("INVALID_ARGUMENT", `Replacement ${index + 1} must be an object`);
   }
@@ -13,22 +13,22 @@ function validateReplacement(replacement, index) {
   if (
     typeof oldText !== "string" ||
     !oldText ||
-    oldText.length > MAX_REPLACEMENT_TEXT_CHARS ||
+    oldText.length > maxChars ||
     oldText.includes("\0")
   ) {
     throw new RemoteError(
       "INVALID_ARGUMENT",
-      `Replacement ${index + 1} requires non-empty oldText without NUL bytes (maximum ${MAX_REPLACEMENT_TEXT_CHARS} characters)`,
+      `Replacement ${index + 1} requires non-empty oldText without NUL bytes (maximum ${maxChars} characters)`,
     );
   }
   if (
     typeof newText !== "string" ||
-    newText.length > MAX_REPLACEMENT_TEXT_CHARS ||
+    newText.length > maxChars ||
     newText.includes("\0")
   ) {
     throw new RemoteError(
       "INVALID_ARGUMENT",
-      `Replacement ${index + 1} requires newText without NUL bytes (maximum ${MAX_REPLACEMENT_TEXT_CHARS} characters)`,
+      `Replacement ${index + 1} requires newText without NUL bytes (maximum ${maxChars} characters)`,
     );
   }
   if (
@@ -52,6 +52,7 @@ function validateReplacement(replacement, index) {
 }
 
 export function applyLiteralEdits(currentText, replacements, {
+  single = false,
   maxOutputChars = MAX_BATCH_OUTPUT_CHARS,
 } = {}) {
   if (!Array.isArray(replacements) || replacements.length < 1 || replacements.length > MAX_BATCH_REPLACEMENTS) {
@@ -60,7 +61,8 @@ export function applyLiteralEdits(currentText, replacements, {
       `replacements must contain between 1 and ${MAX_BATCH_REPLACEMENTS} items`,
     );
   }
-  const normalized = replacements.map(validateReplacement);
+  const normalized = replacements.map((item, i) => validateReplacement(item, i,
+    single && replacements.length === 1 ? MAX_BATCH_OUTPUT_CHARS : MAX_REPLACEMENT_TEXT_CHARS));
   if (!Number.isInteger(maxOutputChars) || maxOutputChars < 1 || maxOutputChars > MAX_BATCH_OUTPUT_CHARS) {
     throw new RemoteError(
       "INVALID_ARGUMENT",
@@ -141,6 +143,6 @@ export function applyLiteralEdits(currentText, replacements, {
     text,
     replacements: totalReplacements,
     steps,
-    changed: steps.some((step) => step.changed),
+    changed: text !== currentText,
   };
 }

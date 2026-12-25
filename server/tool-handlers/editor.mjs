@@ -1,4 +1,5 @@
 import { RemoteError } from "../errors.mjs";
+import { assertToolAllowed } from "../remote-policy.mjs";
 import { defineHandlers } from "./common.mjs";
 
 function validateTerminalWorkspace(runtime, input) {
@@ -17,64 +18,6 @@ function validateTerminalWorkspace(runtime, input) {
     );
   }
 }
-
-const lspSymbols = ({ runtime, input, context, request }) => runtime.lsp.symbols(
-  request.targetId,
-  input.path,
-  {
-    server: input.server || null,
-    timeoutMs: input.timeoutMs ?? 20000,
-    signal: context.signal,
-  },
-);
-
-const lspDiagnostics = ({ runtime, input, context, request }) => runtime.lsp.diagnostics(
-  request.targetId,
-  input.path,
-  {
-    server: input.server || null,
-    timeoutMs: input.timeoutMs ?? 20000,
-    waitMs: input.waitMs ?? 1500,
-    signal: context.signal,
-  },
-);
-
-const lspDefinition = ({ runtime, input, context, request }) => runtime.lsp.definition(
-  request.targetId,
-  input.path,
-  {
-    line: input.line,
-    character: input.character,
-    server: input.server || null,
-    timeoutMs: input.timeoutMs ?? 20000,
-    signal: context.signal,
-  },
-);
-
-const lspReferences = ({ runtime, input, context, request }) => runtime.lsp.references(
-  request.targetId,
-  input.path,
-  {
-    line: input.line,
-    character: input.character,
-    includeDeclaration: input.includeDeclaration !== false,
-    server: input.server || null,
-    timeoutMs: input.timeoutMs ?? 20000,
-    signal: context.signal,
-  },
-);
-
-const lspHover = ({ runtime, input, context, request }) => runtime.lsp.hover(
-  request.targetId,
-  input.path,
-  {
-    line: input.line,
-    character: input.character,
-    server: input.server || null,
-    timeoutMs: input.timeoutMs ?? 20000,
-    signal: context.signal,
-  },
-);
 
 const terminalCreate = ({ runtime, input, request }) => runtime.manager.createTerminal(
   request.targetId,
@@ -96,8 +39,13 @@ const terminalRead = ({ runtime, input, context }) => {
   });
 };
 
-const terminalWrite = ({ runtime, input }) => {
+const terminalWrite = async ({ runtime, input }) => {
   validateTerminalWorkspace(runtime, input);
+  const terminal = runtime.manager.terminals.get(input.terminalId);
+  if (!terminal) throw new RemoteError("TERMINAL_NOT_FOUND", "Remote terminal was not found");
+  if (runtime.store.getWorkspacePolicy) {
+    assertToolAllowed(await runtime.store.getWorkspacePolicy(terminal.workspaceId), "remote_terminal_write");
+  }
   return runtime.manager.writeTerminal(input.terminalId, input.data, {
     encoding: input.encoding || "base64",
   });
@@ -116,12 +64,12 @@ const terminalClose = ({ runtime, input }) => {
   return runtime.manager.closeTerminal(input.terminalId);
 };
 
-const terminalList = ({ runtime, request }) => runtime.manager.listTerminals(request.targetId);
-
 const checkChanges = ({ runtime, input, context, request }) => runtime.manager.checkChanges(
   request.targetId,
   {
     directories: input.directories || ["."],
+    metadataOnly: input.metadataOnly || [],
+    directoryLimit: input.directoryLimit,
     files: input.files || [],
   },
   { signal: context.signal },
@@ -209,31 +157,12 @@ const gitBlame = ({ runtime, input, context, request }) => runtime.git.blame(
   },
 );
 
-const gitCompare = ({ runtime, input, context, request }) => runtime.git.compare(
-  request.targetId,
-  {
-    from: input.from,
-    to: input.to,
-    path: input.path,
-    timeoutMs: input.timeoutMs,
-    maxOutputBytes: input.maxOutputBytes,
-    checkoutPath: input.checkoutPath,
-    signal: context.signal,
-  },
-);
-
 export const EDITOR_TOOL_HANDLERS = defineHandlers([
-  ["remote_lsp_symbols", lspSymbols],
-  ["remote_lsp_diagnostics", lspDiagnostics],
-  ["remote_lsp_definition", lspDefinition],
-  ["remote_lsp_references", lspReferences],
-  ["remote_lsp_hover", lspHover],
   ["remote_terminal_create", terminalCreate],
   ["remote_terminal_read", terminalRead],
   ["remote_terminal_write", terminalWrite],
   ["remote_terminal_resize", terminalResize],
   ["remote_terminal_close", terminalClose],
-  ["remote_terminal_list", terminalList],
   ["remote_check_changes", checkChanges],
   ["remote_git_status", gitStatus],
   ["remote_git_diff", gitDiff],
@@ -242,5 +171,4 @@ export const EDITOR_TOOL_HANDLERS = defineHandlers([
   ["remote_git_checkouts", gitCheckouts],
   ["remote_git_show", gitShow],
   ["remote_git_blame", gitBlame],
-  ["remote_git_compare", gitCompare],
 ]);

@@ -4,6 +4,7 @@ import { FILESYSTEM_TOOL_HANDLERS } from "./filesystem.mjs";
 import { PROCESS_TOOL_HANDLERS } from "./processes.mjs";
 import { EDITOR_TOOL_HANDLERS } from "./editor.mjs";
 import { OPERATION_TOOL_HANDLERS } from "./operations.mjs";
+import { REGISTERED_HANDLER_NAMES, toolRegistration } from "../tool-registry.mjs";
 
 const REGISTERED_TOOL_HANDLERS = new Map();
 for (const handlers of [
@@ -15,11 +16,16 @@ for (const handlers of [
   OPERATION_TOOL_HANDLERS,
 ]) {
   for (const [name, handler] of Object.entries(handlers)) {
+    if (!toolRegistration(name)) throw new Error("Unregistered handler: " + name);
     if (REGISTERED_TOOL_HANDLERS.has(name)) {
       throw new Error(`Duplicate tool handler across modules: ${name}`);
     }
     REGISTERED_TOOL_HANDLERS.set(name, handler);
   }
+}
+const missingHandlers = REGISTERED_HANDLER_NAMES.filter((name) => !REGISTERED_TOOL_HANDLERS.has(name));
+if (missingHandlers.length > 0) {
+  throw new Error(`Missing active tool handlers: ${missingHandlers.join(", ")}`);
 }
 
 export function findToolHandler(name) {

@@ -6,15 +6,21 @@ import { McpServer } from "./mcp-server.mjs";
 import { createAuthBroker } from "./auth-broker.mjs";
 import { SecureCredentialStore } from "./credential-store.mjs";
 import { AuditLog } from "./audit.mjs";
+import { projectOptions } from "./project.mjs";
 import { VERSION } from "./version.mjs";
 
 const MAX_PENDING_DISPATCHES = 256;
-const store = new ConfigStore();
+const store = new ConfigStore(projectOptions(process.argv.slice(2)));
+if (store.project) await store.projectBinding();
 const audit = new AuditLog({ dataDir: store.dataDirectory });
 const credentialStore = new SecureCredentialStore({ dataDir: store.dataDirectory });
-const authBroker = await createAuthBroker({ credentialStore, audit });
+const authBroker = await createAuthBroker({
+  credentialStore, audit,
+  manageProject: store.project ? null : input => store.manageProject(input),
+});
 const manager = new RemoteManager({ store, authProvider: authBroker, credentialStore });
 const backend = new WorkbenchTools({
+  codex: true,
   manager,
   configStore: store,
   audit,

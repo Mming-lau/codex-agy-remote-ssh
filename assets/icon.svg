@@ -1,7 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Remote SSH Workbench">
-  <rect width="64" height="64" rx="15" fill="#087f5b"/>
-  <rect x="11" y="15" width="42" height="34" rx="6" fill="#e7f7f0"/>
-  <path d="M20 26l7 6-7 6" fill="none" stroke="#075e45" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M31 38h12" fill="none" stroke="#075e45" stroke-width="3.5" stroke-linecap="round"/>
-  <circle cx="48" cy="15" r="7" fill="#ffb547" stroke="#087f5b" stroke-width="3"/>
+  <rect width="64" height="64" rx="15" fill="#2563EB"/>
+  <rect x="11" y="15" width="42" height="34" rx="6" fill="#EAF2FF"/>
+  <path d="M20 26l7 6-7 6" fill="none" stroke="#1D4ED8" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M31 38h12" fill="none" stroke="#1D4ED8" stroke-width="3.5" stroke-linecap="round"/>
+  <circle cx="48" cy="15" r="7" fill="#FFB547" stroke="#2563EB" stroke-width="3"/>
 </svg>

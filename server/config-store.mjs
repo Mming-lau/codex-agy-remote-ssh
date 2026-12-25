@@ -2,6 +2,8 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
 import { randomBytes } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
+import { createProject, projectInfo, updateProject, verifyProject } from "./project.mjs";
 import { RemoteError } from "./errors.mjs";
 import { cleanString, expandHome, normalizeFingerprint, nowIso } from "./util.mjs";
 import { normalizePolicyMode } from "./remote-policy.mjs";
@@ -80,7 +82,9 @@ function validateIdentityFile(file) {
 }
 
 export class ConfigStore {
-  constructor({ dataDir } = {}) {
+  constructor({ dataDir, project = null, projectDirectory } = {}) {
+    this.project = project;
+    this.projectDirectory = projectDirectory;
     this.dataDir =
       dataDir ||
       process.env.CODEX_REMOTE_DATA_DIR ||
@@ -93,9 +97,16 @@ export class ConfigStore {
 
   async _load() {
     if (this._data) return this._data;
+    const data = await this._readDocument();
+    if (this.project) verifyProject(this.project, data);
+    this._data = data;
+    return data;
+  }
+
+  async _readDocument() {
     try {
       const raw = await fs.readFile(this.filePath, "utf8");
-      this._data = this._normalizeDocument(JSON.parse(raw));
+      return this._normalizeDocument(JSON.parse(raw));
     } catch (error) {
       if (error.code !== "ENOENT") {
         throw new RemoteError("CONFIG_READ_FAILED", "Failed to read plugin configuration", {
@@ -103,9 +114,47 @@ export class ConfigStore {
           cause: String(error.message || error).slice(0, 300),
         });
       }
-      this._data = emptyDocument();
+      return emptyDocument();
     }
-    return this._data;
+  }
+
+  async projectBinding() {
+    // A different process may have revoked the entry or changed its policy.
+    // Refresh between calls, never in the middle of a local config write.
+    const read = this._queue.then(async () => {
+      const data = await this._readDocument();
+      const binding = verifyProject(this.project, data);
+      this._data = data;
+      return binding;
+    });
+    this._queue = read.catch(() => {});
+    return read;
+  }
+
+  async manageProject({ action, workspaceId, name, revision, confirm }) {
+    if (this.project) throw new RemoteError("PROJECT_LOCKED", "Manage projects from an unbound workbench.");
+    return this._serialize(async data => {
+      const workspace = data.workspaces.find(item => item.id === workspaceId);
+      const connection = data.connections.find(item => item.id === workspace?.connectionId);
+      if (!workspace || !connection) throw new RemoteError("WORKSPACE_NOT_FOUND", "Unknown workspace");
+      const current = projectInfo(workspace, connection, this.projectDirectory);
+      if (action === "status") return current;
+      if (confirm !== true || revision !== current.revision) {
+        throw new RemoteError("PROJECT_CHANGED", "Check the current project and confirm again.");
+      }
+      if (action === "upgrade" || action === "restore") {
+        return updateProject(workspace, connection, this.dataDir, action, this.projectDirectory, () => this._save());
+      }
+      if (action === "create") {
+        workspace.project = await createProject(workspace, connection, this.dataDir, name, this.projectDirectory);
+      } else if (action === "unlink" && workspace.project) {
+        delete workspace.project;
+      } else {
+        throw new RemoteError("INVALID_ARGUMENT", "Unknown project operation");
+      }
+      await this._save();
+      return projectInfo(workspace, connection, this.projectDirectory);
+    });
   }
 
   _normalizeDocument(document) {
@@ -165,8 +214,41 @@ export class ConfigStore {
 
   _serialize(operation) {
     const run = this._queue.then(async () => {
-      const data = await this._load();
-      return operation(data);
+      // Multiple Codex sessions can write the same file. Reload under the
+      // lock so a visit cannot undo a concurrent policy or host-key change.
+      await fs.mkdir(this.dataDir, { recursive: true, mode: 0o700 });
+      const lock = this.filePath + ".lock";
+      const deadline = Date.now() + 3000;
+      let clearedStale = false;
+      for (;;) {
+        try {
+          await fs.mkdir(lock, { mode: 0o700 });
+          break;
+        } catch (error) {
+          if (error.code !== "EEXIST") throw error;
+          if (Date.now() >= deadline) {
+            if (!clearedStale) {
+              const info = await fs.stat(lock).catch(() => null);
+              if (info && Date.now() - info.mtimeMs > 30000) {
+                clearedStale = true;
+                await fs.rmdir(lock).catch(() => {});
+                continue;
+              }
+            }
+            throw new RemoteError("CONFIG_BUSY", "Configuration is locked. Check for another running writer.", { lock });
+          }
+          await delay(25);
+        }
+      }
+      try {
+        this._data = null;
+        return await operation(await this._load());
+      } catch (error) {
+        this._data = null;
+        throw error;
+      } finally {
+        await fs.rmdir(lock).catch(() => {});
+      }
     });
     this._queue = run.catch(() => {});
     return run;
@@ -319,6 +401,8 @@ export class ConfigStore {
       identityFile: connection.identityFile,
       useSshConfig: connection.useSshConfig !== false,
       isDefault: workspace.isDefault === true,
+      pinned: workspace.pinned === true,
+      lastUsedAt: typeof workspace.lastUsedAt === "string" ? workspace.lastUsedAt : null,
       policyMode: normalizePolicyMode(workspace.policyMode, connection.policyMode || "workspace-write"),
       createdAt: workspace.createdAt,
       updatedAt: workspace.updatedAt,
@@ -333,7 +417,7 @@ export class ConfigStore {
     const data = await this._load();
     const connections = new Map(data.connections.map((item) => [item.id, item]));
     return data.workspaces
-      .filter((workspace) => connections.has(workspace.connectionId))
+      .filter(workspace => connections.has(workspace.connectionId) && (!this.project || this.project.workspaceId === workspace.id))
       .map((workspace) => this._workspaceView(workspace, connections.get(workspace.connectionId)));
   }
 
@@ -421,6 +505,34 @@ export class ConfigStore {
       data.workspaces.push(workspace);
       await this._save();
       return this._workspaceView(workspace, connection);
+    });
+  }
+
+  async updateWorkspacePreferences({ workspaceId, pinned, visited, view, readView }) {
+    if (readView === true) {
+      const workspace = (await this._load()).workspaces.find(item => item.id === workspaceId);
+      if (!workspace) throw new RemoteError("WORKSPACE_NOT_FOUND", "Unknown workspace");
+      return { workspaceId, view: workspace.sidebarView || {} };
+    }
+    return this._serialize(async (data) => {
+      const item = data.workspaces.find(w => w.id === workspaceId);
+      if (!item) throw new RemoteError("WORKSPACE_NOT_FOUND", "Unknown workspace");
+      if (typeof pinned !== "boolean" && visited !== true && !view) {
+        throw new RemoteError("INVALID_ARGUMENT", "Supply pinned or visited");
+      }
+      const next = { ...item };
+      if (typeof pinned === "boolean") next.pinned = pinned;
+      if (view) {
+        next.sidebarView = { ...item.sidebarView, ...view };
+        if (next.sidebarView.restore === "off") delete next.sidebarView.session;
+        if (Buffer.byteLength(JSON.stringify(next.sidebarView)) > 65536) {
+          throw new RemoteError("INVALID_ARGUMENT", "Sidebar preferences exceed 64 KiB");
+        }
+      }
+      if (visited === true) next.lastUsedAt = nowIso();
+      data.workspaces[data.workspaces.indexOf(item)] = next;
+      await this._save();
+      return { workspaceId, pinned: next.pinned === true, lastUsedAt: next.lastUsedAt || null };
     });
   }
 

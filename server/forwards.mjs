@@ -610,14 +610,7 @@ export class ForwardService {
   }
 
   _lifecycle(event) {
-    if (event.type === "shutdown") {
-      for (const record of this.records.values()) {
-        record.stopped = true;
-        void this._closeResources(record, { state: "stopped" });
-      }
-      this.records.clear();
-      return;
-    }
+    if (event.type === "shutdown") return this.close();
     if (event.type === "disconnected") {
       for (const record of this.records.values()) {
         if (record.connectionId !== event.connectionId) continue;
@@ -660,11 +653,13 @@ export class ForwardService {
 
   close() {
     this.unsubscribe?.();
+    const pending = [];
     for (const record of this.records.values()) {
       record.stopped = true;
-      void this._closeResources(record, { state: "stopped" });
+      pending.push(this._closeResources(record, { state: "stopped" }));
     }
     this.records.clear();
+    return Promise.allSettled(pending);
   }
 }
 

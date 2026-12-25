@@ -533,6 +533,14 @@ export class TransferService {
     return transferView(job);
   }
 
+  async abortWorkspace(workspaceId) {
+    for (const job of this.jobs.values()) {
+      if (job.workspaceId === workspaceId && job.state === "active") {
+        await this.cancel(job.id).catch(() => {});
+      }
+    }
+  }
+
   status(transferId) {
     return transferView(this._job(transferId));
   }

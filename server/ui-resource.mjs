@@ -1,3 +1,4 @@
+import { ACTION_TOOLS } from "./tool-surface.mjs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -21,14 +22,37 @@ export const UI_TOOL_META = {
   },
 };
 
+// Components share the sidebar module scope. Resolve only checked-in source
+// files here, keeping the MCP resource self-contained and offline.
+async function assembleSidebar() {
+  let source = await fs.readFile(htmlPath, "utf8");
+  for (const name of ["base", "compact"]) {
+    const css = await fs.readFile(path.join(here, "../assets/workbench", name + ".css"), "utf8");
+    if (/<\/style/iu.test(css)) throw new Error("Unexpected style terminator");
+    source = source.replace("/* @include " + name + ".css */", () => css);
+  }
+  const markers = [...source.matchAll(/^[ ]*\/\/ @include ([a-z-]+\.js)$/gmu)];
+  const parts = await Promise.all(markers.map(async ([, name]) => {
+    const script = await fs.readFile(path.join(here, "../assets/workbench", name), "utf8");
+    if (/<\/script/iu.test(script)) throw new Error("Unexpected script terminator in " + name);
+    return script;
+  }));
+  let index = 0;
+  return source.replace(/^[ ]*\/\/ @include ([a-z-]+\.js)$/gmu, () => parts[index++]);
+}
+
 export async function loadWorkbenchUi(authBroker = null) {
   const [html, ...assets] = await Promise.all([
-    fs.readFile(htmlPath, "utf8"),
+    assembleSidebar(),
     ...XTERM_ASSETS.map((name) => fs.readFile(path.join(xtermDirectory, name), "utf8")),
     ...HIGHLIGHT_ASSETS.map((name) => fs.readFile(path.join(highlightDirectory, name), "utf8")),
   ]);
   const [css, xterm, fit, unicode, highlight, verilog] = assets;
+  const aliases = Object.fromEntries(Object.entries(ACTION_TOOLS).flatMap(([group, actions]) =>
+    Object.entries(actions).map(([action, handler]) => [handler, [group, action]]),
+  ));
   const rendered = html
+    .replace("__REMOTE_TOOL_ALIASES__", () => JSON.stringify(aliases))
     .replace("__REMOTE_SSH_VERSION__", () => VERSION)
     .replace(
       "<!-- REMOTE_SSH_XTERM_CSS -->",

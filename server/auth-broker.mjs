@@ -64,6 +64,7 @@ export class AuthBroker {
     maxPending = MAX_PENDING_REQUESTS,
     maxAskpassHelpers = MAX_ASKPASS_HELPERS,
     maxRetainedAskpass = MAX_RETAINED_ASKPASS,
+    manageProject = null,
     credentialStore = null,
     audit = null,
   } = {}) {
@@ -81,6 +82,7 @@ export class AuthBroker {
       1,
       MAX_RETAINED_ASKPASS,
     );
+    this.manageProject = manageProject;
     this.credentialStore = credentialStore;
     this.audit = audit;
     this.pageToken = randomBytes(32).toString("base64url");
@@ -656,6 +658,11 @@ export class AuthBroker {
           persistError: persistError ? true : false,
         });
         this._send(response, 200, { accepted: true, persisted, persistError });
+        return;
+      }
+      if (request.method === "POST" && request.url === "/project" && this.manageProject) {
+        const result = await this.manageProject(await this._json(request));
+        this._send(response, 200, result);
         return;
       }
       if (request.method === "POST" && request.url === "/policy/approve") {

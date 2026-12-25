@@ -1,8 +1,8 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { createHash, randomBytes } from "node:crypto";
-import { RemoteError, mapSftpError } from "./errors.mjs";
-import { entryTypeFromMode, resolveSafePath } from "./path-guard.mjs";
+import { RemoteError } from "./errors.mjs";
+import { entryTypeFromMode } from "./path-guard.mjs";
 import { boundedConcurrency, runBounded } from "./bounded-concurrency.mjs";
 import {
   mirrorRelativeSegments,
@@ -224,6 +224,8 @@ export class MirrorService {
     this.data = null;
     this.locks = new Map();
     this.watchers = new Map();
+    // A stopped watcher can still be committing its last push and audit entry.
+    this.pendingPushes = new Set();
     this.hashCaches = new Map();
     this.hashConcurrency = boundedConcurrency(hashConcurrency, 4, 8);
     this.hashRevalidateMs = Math.max(0, Math.min(60_000, Number(hashRevalidateMs) || 0));
@@ -1181,7 +1183,6 @@ export class MirrorService {
         lastError: null,
         timer: null,
         pushInFlight: false,
-        currentPush: null,
         pendingChange: false,
         pendingPaths: new Set(),
         pendingFullRevalidate: false,
@@ -1202,17 +1203,16 @@ export class MirrorService {
           watcher.timer = null;
           if (!watcher.active || watcher.paused || this.closed || watcher.pushInFlight) return;
           watcher.pushInFlight = true;
-          let finishPush;
-          watcher.currentPush = new Promise((resolve) => {
-            finishPush = resolve;
-          });
+          let push;
           watcher.pendingChange = false;
           const forcedPaths = [...watcher.pendingPaths];
           const fresh = watcher.pendingFullRevalidate;
           watcher.pendingPaths.clear();
           watcher.pendingFullRevalidate = false;
           try {
-            const result = await this.push(workspaceId, { fresh, forcedPaths });
+            push = this.push(workspaceId, { fresh, forcedPaths });
+            this.pendingPushes.add(push);
+            const result = await push;
             watcher.lastPushAt = new Date().toISOString();
             watcher.lastError = null;
             watcher.lastScan = result.scan || null;
@@ -1224,8 +1224,7 @@ export class MirrorService {
             watcher.lastError = { code: error.code || "MIRROR_PUSH_FAILED", message: error.message };
           } finally {
             watcher.pushInFlight = false;
-            watcher.currentPush = null;
-            finishPush();
+            this.pendingPushes.delete(push);
             if (watcher.pendingChange && watcher.active && !watcher.paused) schedulePush();
           }
         }, watcher.debounceMs);
@@ -1343,13 +1342,9 @@ export class MirrorService {
 
   async close() {
     this.closed = true;
-    const pending = [];
-    for (const watcher of this.watchers.values()) {
-      if (watcher.currentPush) pending.push(watcher.currentPush);
-    }
     for (const workspaceId of [...this.watchers.keys()]) this.watchStop(workspaceId);
+    await Promise.allSettled(this.pendingPushes);
     this.hashCaches.clear();
-    await Promise.allSettled(pending);
   }
 }
 

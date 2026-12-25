@@ -27,6 +27,9 @@ const listDirectory = ({ runtime, input, context, request }) => runtime.manager.
   input.path || ".",
   {
     includeHidden: input.includeHidden === true,
+    limit: input.limit ?? (input.offset !== undefined || input.cursor ? 200 : undefined),
+    cursor: input.cursor,
+    offset: input.offset,
     signal: context.signal,
   },
 );
@@ -41,12 +44,17 @@ const readFile = async ({ runtime, input, context, request }) => {
   const paged = input.startLine !== undefined
     || input.endLine !== undefined
     || input.maxLines !== undefined;
+  const window = input.offset !== undefined || input.length !== undefined || input.tailLines !== undefined
+    ? { offset: input.offset, length: input.length, tailLines: input.tailLines, follow: input.follow, followCursor: input.followCursor } : undefined;
+  if (window && paged) throw new RemoteError("INVALID_ARGUMENT", "Line pages cannot be combined with byte windows or tailLines");
   const read = await runtime.manager.readFile(request.targetId, input.path, {
     encoding: input.encoding || "utf8",
-    maxBytes: input.maxBytes ?? (paged ? 10 * 1024 * 1024 : undefined),
+    window,
+    lines: paged ? input : undefined,
+    maxBytes: input.maxBytes ?? (window ? input.length ?? 131072 : undefined) ?? (paged ? 10 * 1024 * 1024 : undefined),
     signal: context.signal,
   });
-  if (!paged) return read;
+  if (!paged || read.paged) return read;
   if (read.encoding === "base64") {
     throw new RemoteError(
       "INVALID_ARGUMENT",
@@ -54,6 +62,7 @@ const readFile = async ({ runtime, input, context, request }) => {
     );
   }
   const lines = read.content.split("\n").map((line) => line.replace(/\r$/u, ""));
+  if (lines.at(-1) === "") lines.pop();
   const startLine = input.startLine ?? 1;
   const maxLines = input.maxLines ?? 2000;
   let endLine = input.endLine ?? startLine + maxLines - 1;
@@ -73,42 +82,27 @@ const readFile = async ({ runtime, input, context, request }) => {
     content,
     paged: true,
     startLine,
-    endLine: Math.min(endLine, lines.length),
+    endLine: selected.length ? startLine + selected.length - 1 : null,
     totalLines: lines.length,
     shownLines: selected.length,
   };
 };
 
-const statPath = ({ runtime, input, request }) => runtime.manager.statPath(
-  request.targetId,
-  input.path,
+const statPath = ({ runtime, input, context, request }) => runtime.manager.statPath(
+  request.targetId, input.path, { includeRevision: input.includeRevision, signal: context.signal },
 );
 
 const writeFile = ({ runtime, input, context, request }) => {
-  const createParents = input.createParents !== undefined
-    ? input.createParents === true
-    : input.mkdir !== false;
   return runtime.manager.writeFile(request.targetId, input.path, input.content, {
     encoding: input.encoding || "utf8",
     expectedRevision: input.expectedRevision,
-    createParents,
+    createParents: input.createParents !== false,
     signal: context.signal,
   });
 };
 
 const edit = ({ runtime, input, context, request }) => {
-  const remotePath = input.path ?? input.filePath ?? input.file_path;
-  const oldText = input.oldText ?? input.old ?? input.old_string;
-  const newText = input.newText ?? input.new ?? input.new_string;
-  if (typeof remotePath !== "string" || !remotePath) {
-    throw new RemoteError("INVALID_ARGUMENT", "remote_edit requires path (or file_path)");
-  }
-  if (typeof oldText !== "string") {
-    throw new RemoteError("INVALID_ARGUMENT", "remote_edit requires oldText (or old / old_string)");
-  }
-  if (typeof newText !== "string") {
-    throw new RemoteError("INVALID_ARGUMENT", "remote_edit requires newText (or new / new_string)");
-  }
+  const { path: remotePath, oldText, newText } = input;
   if (input.replaceAll === true && input.count !== undefined) {
     throw new RemoteError("INVALID_ARGUMENT", "Use either replaceAll or count, not both");
   }
@@ -123,19 +117,6 @@ const edit = ({ runtime, input, context, request }) => {
   });
 };
 
-const append = ({ runtime, input, context, request }) => runtime.manager.appendFile(
-  request.targetId,
-  input.path,
-  input.content,
-  {
-    expectedRevision: input.expectedRevision,
-    createIfMissing: input.createIfMissing !== false,
-    createParents: input.createParents !== false,
-    encoding: input.encoding || "utf8",
-    signal: context.signal,
-  },
-);
-
 const createDirectory = ({ runtime, input, context, request }) => runtime.manager.createDirectory(
   request.targetId,
   input.path,
@@ -146,14 +127,7 @@ const createDirectory = ({ runtime, input, context, request }) => runtime.manage
 );
 
 const movePath = async ({ runtime, input, context, request }) => {
-  const source = input.source ?? input.path;
-  const target = input.target ?? input.dest;
-  if (typeof source !== "string" || typeof target !== "string") {
-    throw new RemoteError(
-      "INVALID_ARGUMENT",
-      "remote_move_path requires source/path and target/dest",
-    );
-  }
+  const { source, target } = input;
   const moved = await runtime.manager.movePath(request.targetId, source, target, {
     overwrite: input.overwrite === true,
     createParents: input.createParents !== false,
@@ -184,60 +158,35 @@ const deletePath = async ({ runtime, input, context, request }) => {
   return deleted;
 };
 
-const search = ({ runtime, input, context, request }) => {
-  const query = input.query ?? input.pattern;
-  const patternSyntax = input.patternSyntax
-    ?? (input.query === undefined ? "regex" : "literal");
-  return runtime.manager.search(request.targetId, query, {
+function searchOptions(input, defaultLimit) {
+  return {
     path: input.path || ".",
     mode: input.mode || "both",
-    caseSensitive: input.caseSensitive !== undefined
-      ? input.caseSensitive === true
-      : input.ignoreCase === false,
-    patternSyntax,
+    caseSensitive: input.caseSensitive === true,
+    patternSyntax: input.patternSyntax ?? "literal",
     glob: input.glob ?? null,
     contextLines: input.contextLines ?? 0,
     includeHidden: input.includeHidden === true,
-    maxResults: input.maxResults ?? input.maxMatches ?? 50,
+    maxResults: input.maxResults ?? defaultLimit,
     maxDepth: input.maxDepth ?? 8,
     maxFileBytes: input.maxFileBytes ?? 512 * 1024,
     maxEntries: input.maxEntries ?? 5000,
     maxContentBytes: input.maxContentBytes ?? 32 * 1024 * 1024,
     contentConcurrency: input.contentConcurrency ?? 4,
-    offset: input.offset ?? 0,
     ignorePatterns: input.ignorePatterns || [],
     useDefaultIgnores: input.useDefaultIgnores !== false,
     useShellTools: input.useShellTools !== false,
-    maxDurationMs: input.maxDurationMs ?? 15000,
-    signal: context.signal,
+    maxDurationMs: input.maxDurationMs ?? 30000,
+  };
+}
+
+const search = ({ runtime, input, context, request }) =>
+  runtime.manager.search(request.targetId, input.query, {
+    ...searchOptions(input, 50), offset: input.offset ?? 0, cursor: input.cursor, signal: context.signal,
   });
-};
 
 const searchStart = ({ runtime, input, request }) => {
-  const query = input.query ?? input.pattern;
-  const patternSyntax = input.patternSyntax
-    ?? (input.query === undefined ? "regex" : "literal");
-  const job = runtime.searchJobs.start(request.targetId, query, {
-    path: input.path || ".",
-    mode: input.mode || "both",
-    caseSensitive: input.caseSensitive !== undefined
-      ? input.caseSensitive === true
-      : input.ignoreCase === false,
-    patternSyntax,
-    glob: input.glob ?? null,
-    contextLines: input.contextLines ?? 0,
-    includeHidden: input.includeHidden === true,
-    maxResults: input.maxResults ?? input.maxMatches ?? 200,
-    maxDepth: input.maxDepth ?? 8,
-    maxFileBytes: input.maxFileBytes ?? 512 * 1024,
-    maxEntries: input.maxEntries ?? 5000,
-    maxContentBytes: input.maxContentBytes ?? 32 * 1024 * 1024,
-    contentConcurrency: input.contentConcurrency ?? 4,
-    ignorePatterns: input.ignorePatterns || [],
-    useDefaultIgnores: input.useDefaultIgnores !== false,
-    useShellTools: input.useShellTools !== false,
-    maxDurationMs: input.maxDurationMs ?? 15000,
-  });
+  const job = runtime.searchJobs.start(request.targetId, input.query, searchOptions(input, 200));
   return searchJobView(runtime, request.targetId, job.searchId);
 };
 
@@ -297,7 +246,6 @@ export const FILESYSTEM_TOOL_HANDLERS = defineHandlers([
   ["remote_stat", statPath],
   ["remote_write_file", writeFile],
   ["remote_edit", edit],
-  ["remote_append", append],
   ["remote_create_directory", createDirectory],
   ["remote_move_path", movePath],
   ["remote_delete_path", deletePath],

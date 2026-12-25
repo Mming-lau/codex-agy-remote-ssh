@@ -28,6 +28,12 @@ function environmentEntries(env) {
   return entries;
 }
 
+function formatPosixCd(cwdValue) {
+  if (!cwdValue) return "";
+  const safe = cwdValue.startsWith("-") ? `./${cwdValue}` : cwdValue;
+  return `cd ${posixShellQuote(safe)}`;
+}
+
 export function buildExecCommand({
   command,
   args,
@@ -35,15 +41,7 @@ export function buildExecCommand({
   cwd,
   env,
 }) {
-  let body = mode === "argv"
-    ? [command, ...(Array.isArray(args) ? args : [])].map(posixShellQuote).join(" ")
-    : command;
-  const entries = environmentEntries(env);
-  if (entries.length) {
-    const assignments = entries.map(([key, value]) => `${key}=${posixShellQuote(value)}`);
-    body = `env ${assignments.join(" ")} ${body}`;
-  }
-  return cwd ? `cd -- ${posixShellQuote(cwd)} && ${body}` : body;
+  return buildPosixBody({ command, args, mode, env }, cwd);
 }
 
 function buildPosixBody({ command, args, mode, env }, cwdValue) {
@@ -54,7 +52,8 @@ function buildPosixBody({ command, args, mode, env }, cwdValue) {
   if (entries.length) {
     body = `env ${entries.map(([key, value]) => `${key}=${posixShellQuote(value)}`).join(" ")} ${body}`;
   }
-  return cwdValue ? `cd -- ${posixShellQuote(cwdValue)} && ${body}` : body;
+  const cd = formatPosixCd(cwdValue);
+  return cd ? `${cd} && ${body}` : body;
 }
 
 function buildPowerShellScript({ command, args, mode, env }, cwdValue) {

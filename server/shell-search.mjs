@@ -46,6 +46,48 @@ export function isProtectedSearchPath(absolutePath) {
   );
 }
 
+// Only files already selected by the SFTP traversal are operands. GNU find
+// rechecks type and size without following links. The inventory lets us reject
+// stale or unsupported output instead of silently reporting zero matches.
+export function buildGrepArgs(batch, query, caseSensitive, maxFileBytes, limit) {
+  if (query.includes("{}") || [";", "+"].includes(query) ||
+      (!caseSensitive && /[^\x00-\x7f]/u.test(query))) return null;
+  return [...batch.map(item => "./" + item.name), "-maxdepth", "0", "-type", "f",
+    "-size", "-" + (maxFileBytes + 1) + "c", "-printf", "%p:%s\\n",
+    "-exec", "grep", "-nHIF", ...(caseSensitive ? [] : ["-i"]),
+    "-m", String(limit), "-e", query, "--", "{}", "+"];
+}
+
+export function parseGrepBatch(result, batch, matcher, limit) {
+  if (result.timedOut || result.outputTruncated || result.stderr ||
+      ![0, 1].includes(result.exitCode)) return null;
+  const files = new Map(batch.map(task => [task.name, { task, result: { matches: [] } }]));
+  const inventory = new Set();
+  let count = 0;
+  for (const row of result.stdout.split("\n")) {
+    if (!row) continue;
+    const parsed = /^\.\/([a-zA-Z0-9_.-]+):(\d+)(?::(.*))?$/su.exec(row);
+    if (!parsed) return null;
+    const [, name, number, text] = parsed;
+    const file = files.get(name);
+    if (!file) return null;
+    const line = Number(number);
+    if (text === undefined) {
+      if (inventory.has(name) || line !== file.task.size) return null;
+      inventory.add(name);
+      continue;
+    }
+    const hits = file.result.matches;
+    if (!Number.isSafeInteger(line) || line <= (hits.at(-1)?.line ?? 0) ||
+        hits.length >= limit || !matcher.test(text)) return null;
+    hits.push({ line, snippet: text.slice(0, MAX_SNIPPET_CHARS).trim(), context: false });
+    count++;
+  }
+  // GNU find -exec ... {} + inherits a nonzero result for grep's no-match exit.
+  if (inventory.size !== files.size || (count > 0 && result.exitCode !== 0)) return null;
+  return [...files.values()];
+}
+
 export function buildRipgrepArgs({
   query,
   patternSyntax = "literal",
@@ -92,6 +134,7 @@ function safeRelativePath(relative, startRelative) {
 export function parseRipgrepJsonLines(text, startRelative = ".", { allowPartial = false } = {}) {
   const matches = [];
   let events = 0;
+  let bytesSearched;
   let valid = true;
   const lines = String(text || "").split(/\r?\n/u);
   for (let index = 0; index < lines.length; index += 1) {
@@ -110,6 +153,7 @@ export function parseRipgrepJsonLines(text, startRelative = ".", { allowPartial 
       break;
     }
     events += 1;
+    if (message.type === "summary") bytesSearched = message.data?.stats?.bytes_searched;
     if (message.type !== "match") continue;
     const data = message.data || {};
     const relative = data.path?.text;
@@ -125,52 +169,5 @@ export function parseRipgrepJsonLines(text, startRelative = ".", { allowPartial 
       context: false,
     });
   }
-  return { valid: valid && events > 0, events, matches };
-}
-
-export function shellSearchResult({
-  connectionId,
-  workspaceId,
-  query,
-  patternSyntax,
-  glob,
-  path: searchPath,
-  matches,
-  maxResults,
-  durationMs,
-  partial = false,
-  truncatedReasons = [],
-  stderr = "",
-}) {
-  const selected = matches.slice(0, maxResults);
-  const truncated = partial || selected.length < matches.length;
-  return {
-    connectionId,
-    workspaceId,
-    query,
-    patternSyntax,
-    glob,
-    contextLines: 0,
-    path: searchPath,
-    matches: selected,
-    count: selected.length,
-    truncated,
-    partial,
-    hasMore: truncated,
-    matchedCount: matches.length,
-    offset: 0,
-    truncatedReasons,
-    durationMs,
-    backend: "ripgrep",
-    scanned: {
-      directories: 0,
-      files: 0,
-      contentBytes: 0,
-      entries: 0,
-      ignored: 0,
-      unreadableFiles: 0,
-      unreadableDirectories: 0,
-    },
-    notice: stderr ? String(stderr).slice(0, 500) : null,
-  };
+  return { valid: valid && events > 0, events, matches, bytesSearched };
 }

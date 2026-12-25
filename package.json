@@ -1,6 +1,6 @@
 {
-  "name": "remote-ssh-workbench",
-  "version": "1.0.0",
+  "name": "codex-remote-ssh",
+  "version": "2.0.2",
   "private": true,
   "description": "Codex plugin for multi-workspace SSH/SFTP files, safe interactive authentication, PTY terminals, bounded remote commands, read-only Git, mirrors, forwarding, shared memory, remote Skills, and audit diagnostics.",
   "license": "MIT",

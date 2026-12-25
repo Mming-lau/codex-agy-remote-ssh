@@ -18,12 +18,46 @@ const MAX_BLAME_LINES = 500;
 
 const GIT_READ_ENV = Object.freeze({
   GIT_OPTIONAL_LOCKS: "0",
+  GIT_LITERAL_PATHSPECS: "1",
   GIT_TERMINAL_PROMPT: "0",
   GIT_PAGER: "cat",
-  GIT_EXTERNAL_DIFF: "",
   GIT_NO_LAZY_FETCH: "1",
   LC_ALL: "C",
 });
+
+function parseGitVersion(stdout) {
+  const match = /\b(\d+)\.(\d+)(?:\.(\d+))?(?:\.(\d+))?/u.exec(String(stdout || ""));
+  if (!match) return null;
+  return {
+    major: Number(match[1]),
+    minor: Number(match[2]),
+    patch: Number(match[3] ?? 0),
+    raw: match[0],
+  };
+}
+
+function versionAtLeast(version, major, minor, patch = 0) {
+  if (!version) return false;
+  if (version.major !== major) return version.major > major;
+  if (version.minor !== minor) return version.minor > minor;
+  return (version.patch || 0) >= patch;
+}
+
+function gitCapabilitiesForVersion(version) {
+  const atLeast = (major, minor, patch = 0) => versionAtLeast(version, major, minor, patch);
+  return Object.freeze({
+    version: version || null,
+    literalPathspecs: atLeast(1, 9, 0),
+    noOptionalLocks: atLeast(2, 15, 0),
+    porcelainV2: atLeast(2, 11, 0),
+    logNoShowSignature: atLeast(2, 10, 0),
+    logIsoStrict: atLeast(2, 2, 0),
+    logRefsBare: atLeast(2, 2, 0),
+    branchFormat: atLeast(2, 13, 0),
+    worktreePorcelain: atLeast(2, 7, 0),
+    worktreePorcelainZ: atLeast(2, 36, 0),
+  });
+}
 
 function boundedInteger(value, fallback, minimum, maximum, name) {
   if (value === undefined || value === null) return fallback;
@@ -114,13 +148,14 @@ function parseBlamePorcelain(stdout, limit) {
   let current = null;
   let truncated = false;
   for (const line of String(stdout || "").split(/\r?\n/u)) {
-    const header = /^([0-9a-fA-F]{40,64})\s+(\d+)\s+(\d+)\s+(\d+)$/u.exec(line);
+    // Only the first line of a contiguous group carries the group length.
+    const header = /^([0-9a-fA-F]{40,64})\s+(\d+)\s+(\d+)(?:\s+(\d+))?$/u.exec(line);
     if (header) {
       current = {
         commit: header[1],
         originalLine: Number(header[2]),
         line: Number(header[3]),
-        groupLines: Number(header[4]),
+        groupLines: Number(header[4] ?? 1),
         author: null,
         authorTime: null,
         summary: null,
@@ -169,6 +204,150 @@ function statusName(character) {
     "?": "untracked",
     "!": "ignored",
   }[character] || "unknown";
+}
+
+const UNMERGED_PORCELAIN_V1 = new Set(["DD", "AU", "UD", "UA", "DU", "AA", "UU"]);
+
+function parsePorcelainV1Branch(line) {
+  const branch = {
+    head: null,
+    branch: null,
+    detached: false,
+    upstream: null,
+    ahead: 0,
+    behind: 0,
+  };
+  const body = String(line || "").replace(/\r$/u, "").slice(3).trim();
+  if (!body) return branch;
+  if (/^HEAD \(no branch\)/u.test(body)) {
+    branch.detached = true;
+    return branch;
+  }
+  const unborn = /^(?:Initial commit on|No commits yet on)\s+(.+)$/u.exec(body);
+  if (unborn) {
+    branch.branch = unborn[1].trim() || null;
+    return branch;
+  }
+  let mainPart = body;
+  const trackingMatch = /\s+\[([^\]]+)\]$/u.exec(body);
+  if (trackingMatch) {
+    mainPart = body.slice(0, trackingMatch.index);
+    const ahead = /\bahead\s+(\d+)/u.exec(trackingMatch[1]);
+    const behind = /\bbehind\s+(\d+)/u.exec(trackingMatch[1]);
+    if (ahead) branch.ahead = Number(ahead[1]) || 0;
+    if (behind) branch.behind = Number(behind[1]) || 0;
+  }
+  const dots = mainPart.indexOf("...");
+  if (dots >= 0) {
+    branch.branch = mainPart.slice(0, dots) || null;
+    branch.upstream = mainPart.slice(dots + 3) || null;
+  } else {
+    branch.branch = mainPart || null;
+  }
+  return branch;
+}
+
+function parsePorcelainV1(stdout) {
+  let branch = {
+    head: null,
+    branch: null,
+    detached: false,
+    upstream: null,
+    ahead: 0,
+    behind: 0,
+  };
+  const staged = [];
+  const unstaged = [];
+  const untracked = [];
+  const conflicted = [];
+  let pendingOriginal = null;
+  const segments = String(stdout || "").split("\0");
+  for (let segmentIndex = 0; segmentIndex < segments.length; segmentIndex += 1) {
+    let remaining = segments[segmentIndex];
+    if (pendingOriginal !== null) {
+      const targets = pendingOriginal;
+      pendingOriginal = null;
+      const originalPath = cleanRelativePath(remaining);
+      for (const target of targets) target.originalPath = originalPath;
+      continue;
+    }
+    if (remaining.startsWith("## ")) {
+      const newline = remaining.indexOf("\n");
+      const branchLine = newline < 0 ? remaining : remaining.slice(0, newline);
+      branch = parsePorcelainV1Branch(branchLine);
+      remaining = newline < 0 ? "" : remaining.slice(newline + 1);
+    }
+    if (!remaining || remaining.length < 4 || remaining[2] !== " ") continue;
+    const x = remaining[0];
+    const y = remaining[1];
+    const xy = `${x}${y}`;
+    const remotePath = cleanRelativePath(remaining.slice(3));
+    if (!remotePath) continue;
+    if (xy === "??") {
+      untracked.push({
+        path: remotePath,
+        originalPath: null,
+        status: "untracked",
+        staged: false,
+        unmerged: false,
+        modeChanged: false,
+        submodule: false,
+      });
+      continue;
+    }
+    if (xy === "!!") continue;
+    if (UNMERGED_PORCELAIN_V1.has(xy)) {
+      conflicted.push({
+        path: remotePath,
+        originalPath: null,
+        status: "unmerged",
+        staged: false,
+        unmerged: true,
+        modeChanged: false,
+        submodule: false,
+      });
+      continue;
+    }
+    const base = {
+      path: remotePath,
+      originalPath: null,
+      similarity: null,
+      modeChanged: false,
+      submodule: false,
+      unmerged: false,
+    };
+    const entries = [];
+    if (x !== " " && x !== "?" && x !== "!") {
+      const entry = { ...base, status: statusName(x), staged: true };
+      staged.push(entry);
+      entries.push(entry);
+    }
+    if (y !== " " && y !== "?" && y !== "!") {
+      const entry = { ...base, status: statusName(y), staged: false };
+      unstaged.push(entry);
+      entries.push(entry);
+    }
+    if ((x === "R" || x === "C" || y === "R" || y === "C") && entries.length) {
+      pendingOriginal = entries;
+    }
+  }
+  const changes = [...staged, ...unstaged, ...untracked, ...conflicted];
+  return {
+    branch,
+    staged,
+    unstaged,
+    untracked,
+    conflicted,
+    changes,
+    clean: changes.length === 0,
+  };
+}
+
+function normalizeGitIsoDate(value) {
+  const text = String(value || "").trim();
+  const match = /^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2}) ([+-]\d{2})(\d{2})$/u.exec(text);
+  if (!match) return text;
+  return `${match[1]}T${match[2]}${match[3]}:${match[4]}`;
 }
 
 function parsePorcelainV2(stdout) {
@@ -457,7 +636,7 @@ function parseLog(stdout, limit) {
   let malformed = false;
   for (const segment of String(stdout || "").split("\x1e")) {
     if (!segment.trim()) continue;
-    const fields = segment.split("\0");
+    const fields = segment.split(segment.includes("\0") ? "\0" : "\x1f");
     if (fields.length < 6) {
       malformed = true;
       continue;
@@ -470,7 +649,8 @@ function parseLog(stdout, limit) {
     const graph = fields[0].slice(0, match.index).replace(/^\r?\n/u, "").replace(/\r$/u, "");
     const hash = match[1];
     const parents = fields[1].split(/\s+/u).filter(Boolean);
-    const refs = fields[4]
+    const refsRaw = fields[4].trim().replace(/^\((.*)\)$/u, "$1");
+    const refs = refsRaw
       .split(",")
       .map((item) => item.trim().replace(/^HEAD -> /u, ""))
       .filter(Boolean);
@@ -479,7 +659,7 @@ function parseLog(stdout, limit) {
       shortHash: hash.slice(0, 8),
       parents,
       author: fields[2],
-      date: fields[3],
+      date: normalizeGitIsoDate(fields[3]),
       refs,
       subject: fields[5].replace(/\r$/u, ""),
       graph,
@@ -495,17 +675,63 @@ export class GitService {
     this.manager = manager;
     this.executor = executor || ((connectionId, command, options) =>
       manager.exec(connectionId, command, options));
+    this._capabilitiesCache = new Map();
   }
 
-  _commonArguments(args) {
+  async _capabilitiesKey(connectionId) {
+    if (this.manager?.connectionStatus) {
+      try {
+        const status = await this.manager.connectionStatus(connectionId);
+        if (status?.connectionId) {
+          return `${status.connectionId}\0${status.resolvedHost || status.host || ""}\0${status.connectedAt || ""}`;
+        }
+      } catch {
+        // Fall back to the provided id when connection status is unavailable.
+      }
+    }
+    return connectionId;
+  }
+
+  async _getCapabilities(connectionId, options = {}) {
+    const key = await this._capabilitiesKey(connectionId);
+    const cached = this._capabilitiesCache.get(key);
+    if (cached) return cached;
+    const timeout = boundedInteger(
+      options.timeoutMs,
+      DEFAULT_GIT_TIMEOUT_MS,
+      1,
+      MAX_GIT_TIMEOUT_MS,
+      "timeoutMs",
+    );
+    const result = await this.executor(connectionId, "git", {
+      mode: "argv",
+      args: ["--version"],
+      cwd: ".",
+      timeoutMs: Math.min(timeout, 5000),
+      maxOutputBytes: 4096,
+      env: { ...GIT_READ_ENV },
+      signal: options.signal,
+    });
+    if (!result || result.ok !== true || result.exitCode !== 0) {
+      throw this._failureToError(result, { operation: "version" });
+    }
+    const capabilities = gitCapabilitiesForVersion(parseGitVersion(result.stdout));
+    if (this._capabilitiesCache.size >= 64) {
+      const oldestKey = this._capabilitiesCache.keys().next().value;
+      if (oldestKey !== undefined) this._capabilitiesCache.delete(oldestKey);
+    }
+    this._capabilitiesCache.set(key, capabilities);
+    return capabilities;
+  }
+
+  _commonArguments(args, capabilities = null) {
     return [
       "--no-pager",
-      "--no-optional-locks",
-      "--literal-pathspecs",
+      ...(capabilities?.noOptionalLocks ? ["--no-optional-locks"] : []),
+      ...(capabilities?.literalPathspecs ? ["--literal-pathspecs"] : []),
       "-c", "core.pager=cat",
       "-c", "core.fsmonitor=false",
       "-c", "core.quotePath=false",
-      "-c", "diff.external=",
       "-c", "protocol.ext.allow=never",
       ...args,
     ];
@@ -517,6 +743,7 @@ export class GitService {
     maxOutputBytes,
     signal,
     checkoutPath,
+    capabilities,
   } = {}) {
     const timeout = boundedInteger(timeoutMs, DEFAULT_GIT_TIMEOUT_MS, 1, MAX_GIT_TIMEOUT_MS, "timeoutMs");
     const maxBytes = boundedInteger(
@@ -526,9 +753,10 @@ export class GitService {
       MAX_GIT_OUTPUT_BYTES,
       "maxOutputBytes",
     );
+    const resolvedCapabilities = capabilities || await this._getCapabilities(connectionId, { timeoutMs: timeout, signal });
     return this.executor(connectionId, "git", {
       mode: "argv",
-      args: this._commonArguments(args),
+      args: this._commonArguments(args, resolvedCapabilities),
       cwd: cwd === "." ? cleanCheckoutPath(checkoutPath) : cwd,
       timeoutMs: timeout,
       maxOutputBytes: maxBytes,
@@ -631,12 +859,6 @@ export class GitService {
     return [cleanPath];
   }
 
-  async _workspaceRoot(connectionId) {
-    if (!this.manager?.connectionStatus) return null;
-    const status = await this.manager.connectionStatus(connectionId);
-    return status?.rootReal || null;
-  }
-
   async _context(targetId, status = null) {
     if (!this.manager?.connectionStatus) return { connectionId: targetId };
     const current = status || await this.manager.connectionStatus(targetId);
@@ -707,17 +929,89 @@ export class GitService {
     };
   }
 
+  async _readHeadOid(connectionId, options) {
+    const result = await this._exec(connectionId, ["rev-parse", "--verify", "--quiet", "HEAD"], options);
+    if (!result || result.ok !== true || result.exitCode !== 0) return null;
+    const hash = String(result.stdout || "").trim().split(/\r?\n/u).pop() || "";
+    return /^[0-9a-fA-F]{40,64}$/u.test(hash) ? hash.toLowerCase() : null;
+  }
+
+  async _readSymbolicHead(connectionId, options) {
+    const result = await this._exec(connectionId, ["symbolic-ref", "-q", "HEAD"], options);
+    if (!result || result.ok !== true || result.exitCode !== 0) return null;
+    return String(result.stdout || "").trim().split(/\r?\n/u).pop() || null;
+  }
+
+  async _readLegacyBranchInfo(connectionId, options) {
+    const [head, symbolicRef] = await Promise.all([
+      this._readHeadOid(connectionId, options),
+      this._readSymbolicHead(connectionId, options),
+    ]);
+    const branchName = symbolicRef ? symbolicRef.replace(/^refs\/heads\//u, "") : null;
+    const branch = {
+      head,
+      branch: branchName,
+      detached: Boolean(head && !branchName),
+      upstream: null,
+      ahead: 0,
+      behind: 0,
+    };
+    if (!branchName) return branch;
+    const upstreamResult = await this._exec(
+      connectionId,
+      ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
+      options,
+    );
+    if (!upstreamResult || upstreamResult.ok !== true || upstreamResult.exitCode !== 0) {
+      return branch;
+    }
+    const upstream = String(upstreamResult.stdout || "").trim().split(/\r?\n/u).pop() || "";
+    if (!upstream || upstream === "@{u}") return branch;
+    branch.upstream = upstream;
+    const countResult = await this._exec(
+      connectionId,
+      ["rev-list", "--left-right", "--count", `${upstream}...HEAD`],
+      options,
+    );
+    if (countResult && countResult.ok === true && countResult.exitCode === 0) {
+      const parts = String(countResult.stdout || "").trim().split(/\s+/u);
+      if (parts.length >= 2) {
+        branch.behind = Math.max(0, Number(parts[0]) || 0);
+        branch.ahead = Math.max(0, Number(parts[1]) || 0);
+      }
+    }
+    return branch;
+  }
+
   async status(connectionId, { timeoutMs, maxOutputBytes, signal, checkoutPath } = {}) {
-    const options = { timeoutMs, maxOutputBytes, signal, checkoutPath };
+    const capabilities = await this._getCapabilities(connectionId, { timeoutMs, signal });
+    const options = { timeoutMs, maxOutputBytes, signal, checkoutPath, capabilities };
     const repository = await this.discoverRepository(connectionId, options);
     if (!repository.isRepository) return { connectionId, ...repository };
-    const result = await this._requireSuccess(
-      connectionId,
-      ["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all"],
-      options,
-      { operation: "status" },
-    );
-    const parsed = parsePorcelainV2(result.stdout);
+    let result;
+    let parsed;
+    if (capabilities.porcelainV2) {
+      result = await this._requireSuccess(
+        connectionId,
+        ["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all"],
+        options,
+        { operation: "status" },
+      );
+      parsed = parsePorcelainV2(result.stdout);
+    } else {
+      const [statusResult, branch] = await Promise.all([
+        this._requireSuccess(
+          connectionId,
+          ["status", "--porcelain", "-z", "--untracked-files=all"],
+          options,
+          { operation: "status" },
+        ),
+        this._readLegacyBranchInfo(connectionId, options),
+      ]);
+      result = statusResult;
+      parsed = parsePorcelainV1(result.stdout);
+      parsed.branch = branch;
+    }
     return {
       connectionId,
       ...repository,
@@ -744,7 +1038,8 @@ export class GitService {
       throw new RemoteError("INVALID_ARGUMENT", "Git diff scope must be worktree or staged");
     }
     const cleanPath = cleanRelativePath(remotePath);
-    const options = { timeoutMs, maxOutputBytes, signal, checkoutPath };
+    const capabilities = await this._getCapabilities(connectionId, { timeoutMs, signal });
+    const options = { timeoutMs, maxOutputBytes, signal, checkoutPath, capabilities };
     const repository = await this.discoverRepository(connectionId, options);
     if (!repository.isRepository) return { connectionId, ...repository, files: [] };
     const pathspecs = await this._renamePathspecs(connectionId, cleanPath, scope, options);
@@ -773,15 +1068,19 @@ export class GitService {
     });
     let untrackedBinary = false;
     if (scope === "worktree" && cleanPath && parsed.files.length === 0) {
+      const statusArgs = capabilities.porcelainV2
+        ? ["status", "--porcelain=v2", "-z", "--untracked-files=all", "--", cleanPath]
+        : ["status", "--porcelain", "-z", "--untracked-files=all", "--", cleanPath];
       const statusResult = await this._requireSuccess(
         connectionId,
-        ["status", "--porcelain=v2", "-z", "--untracked-files=all", "--", cleanPath],
+        statusArgs,
         options,
         { operation: "diff-untracked-status", path: cleanPath },
       );
+      const untrackedPrefix = capabilities.porcelainV2 ? "? " : "?? ";
       const isUntracked = String(statusResult.stdout || "")
         .split("\0")
-        .some((record) => record.startsWith("? "));
+        .some((record) => record.startsWith(untrackedPrefix));
       if (isUntracked) {
         parsed = await this._untrackedDiff(connectionId, cleanPath, options);
         untrackedBinary = parsed.files[0]?.binary === true;
@@ -901,9 +1200,13 @@ export class GitService {
   } = {}) {
     const count = boundedInteger(limit, DEFAULT_LOG_LIMIT, 1, MAX_LOG_LIMIT, "limit");
     const offset = boundedInteger(skip, 0, 0, MAX_LOG_SKIP, "skip");
-    const options = { timeoutMs, maxOutputBytes, signal, checkoutPath };
+    const capabilities = await this._getCapabilities(connectionId, { timeoutMs, signal });
+    const options = { timeoutMs, maxOutputBytes, signal, checkoutPath, capabilities };
     const repository = await this.discoverRepository(connectionId, options);
     if (!repository.isRepository) return { connectionId, ...repository, commits: [] };
+    const fieldSep = capabilities.logIsoStrict ? "%x00" : "%x1f";
+    const dateToken = capabilities.logIsoStrict ? "%aI" : "%ai";
+    const refsToken = capabilities.logRefsBare ? "%D" : "%d";
     const result = await this._exec(
       connectionId,
       [
@@ -912,10 +1215,10 @@ export class GitService {
         "--graph",
         "--decorate=short",
         "--no-color",
-        "--no-show-signature",
+        ...(capabilities.logNoShowSignature ? ["--no-show-signature"] : []),
         `--skip=${offset}`,
         `--max-count=${count + 1}`,
-        "--pretty=format:%H%x00%P%x00%an%x00%aI%x00%D%x00%s%x1e",
+        `--pretty=format:%H${fieldSep}%P${fieldSep}%an${fieldSep}${dateToken}${fieldSep}${refsToken}${fieldSep}%s%x1e`,
       ],
       options,
     );
@@ -964,35 +1267,71 @@ export class GitService {
   }
 
   async branches(connectionId, { timeoutMs, maxOutputBytes, signal, checkoutPath } = {}) {
-    const options = { timeoutMs, maxOutputBytes, signal, checkoutPath };
+    const capabilities = await this._getCapabilities(connectionId, { timeoutMs, signal });
+    const options = { timeoutMs, maxOutputBytes, signal, checkoutPath, capabilities };
     const repository = await this.discoverRepository(connectionId, options);
     if (!repository.isRepository) return { connectionId, ...repository, branches: [] };
-    const result = await this._requireSuccess(
-      connectionId,
-      [
-        "branch",
-        "--all",
-        "--no-color",
-        "--format=%(refname)%09%(objectname)%09%(HEAD)%09%(upstream:short)",
-      ],
-      options,
-      { operation: "branches" },
-    );
-    const branches = String(result.stdout || "")
-      .split(/\r?\n/u)
-      .filter(Boolean)
-      .map((line) => {
-        const fields = line.split("\t");
-        const refname = fields[0] || "";
-        return {
-          name: refname.replace(/^refs\/heads\//u, "").replace(/^refs\/remotes\//u, ""),
-          refname,
-          commit: fields[1] || null,
-          current: fields[2] === "*",
-          remote: refname.startsWith("refs/remotes/"),
-          upstream: fields[3] || null,
-        };
-      });
+    let result;
+    let branches;
+    if (capabilities.branchFormat) {
+      result = await this._requireSuccess(
+        connectionId,
+        [
+          "branch",
+          "--all",
+          "--no-color",
+          "--format=%(refname)%09%(objectname)%09%(HEAD)%09%(upstream:short)",
+        ],
+        options,
+        { operation: "branches" },
+      );
+      branches = String(result.stdout || "")
+        .split(/\r?\n/u)
+        .filter(Boolean)
+        .map((line) => {
+          const fields = line.split("\t");
+          const refname = fields[0] || "";
+          return {
+            name: refname.replace(/^refs\/heads\//u, "").replace(/^refs\/remotes\//u, ""),
+            refname,
+            commit: fields[1] || null,
+            current: fields[2] === "*",
+            remote: refname.startsWith("refs/remotes/"),
+            upstream: fields[3] || null,
+          };
+        });
+    } else {
+      const [refsResult, currentHeadRef] = await Promise.all([
+        this._requireSuccess(
+          connectionId,
+          [
+            "for-each-ref",
+            "--format=%(refname)%09%(objectname)%09%(upstream:short)",
+            "refs/heads",
+            "refs/remotes",
+          ],
+          options,
+          { operation: "branches" },
+        ),
+        this._readSymbolicHead(connectionId, options),
+      ]);
+      result = refsResult;
+      branches = String(result.stdout || "")
+        .split(/\r?\n/u)
+        .filter(Boolean)
+        .map((line) => {
+          const fields = line.split("\t");
+          const refname = fields[0] || "";
+          return {
+            name: refname.replace(/^refs\/heads\//u, "").replace(/^refs\/remotes\//u, ""),
+            refname,
+            commit: fields[1] || null,
+            current: Boolean(currentHeadRef) && refname === currentHeadRef,
+            remote: refname.startsWith("refs/remotes/"),
+            upstream: fields[2] || null,
+          };
+        });
+    }
     return {
       connectionId,
       ...repository,
@@ -1187,7 +1526,8 @@ export class GitService {
       throw new RemoteError("INVALID_ARGUMENT", "startLine must be between 1 and 10000000");
     }
     const lineCount = boundedInteger(maxLines, 100, 1, MAX_BLAME_LINES, "maxLines");
-    const options = { timeoutMs, maxOutputBytes, signal, checkoutPath };
+    const capabilities = await this._getCapabilities(connectionId, { timeoutMs, signal });
+    const options = { timeoutMs, maxOutputBytes, signal, checkoutPath, capabilities };
     const repository = await this.discoverRepository(connectionId, options);
     if (!repository.isRepository) {
       return { connectionId, ...repository, path: cleanPath, entries: [], count: 0, truncated: false };
@@ -1201,7 +1541,6 @@ export class GitService {
       "-c", "blame.ignoreRevsFile=",
       "blame",
       "--line-porcelain",
-      "--no-progress",
       "--no-textconv",
       "-L",
       `${startLine},${endLine}`,
@@ -1244,80 +1583,9 @@ export class GitService {
     };
   }
 
-  async compare(connectionId, {
-    from,
-    to,
-    path: remotePath,
-    timeoutMs,
-    maxOutputBytes,
-    signal,
-    checkoutPath,
-  } = {}) {
-    const fromClean = cleanRevision(from);
-    const toClean = cleanRevision(to);
-    const cleanPath = cleanRelativePath(remotePath);
-    const options = { timeoutMs, maxOutputBytes, signal, checkoutPath };
-    const repository = await this.discoverRepository(connectionId, options);
-    if (!repository.isRepository) {
-      return {
-        connectionId,
-        ...repository,
-        from: null,
-        to: null,
-        path: cleanPath,
-        files: [],
-        clean: true,
-        truncated: false,
-      };
-    }
-    const fromRevision = await this._resolveCommit(connectionId, fromClean, options, "compare-resolve-from");
-    const toRevision = await this._resolveCommit(connectionId, toClean, options, "compare-resolve-to");
-    const args = [
-      "diff",
-      "--no-ext-diff",
-      "--no-textconv",
-      "--no-color",
-      "--find-renames",
-      "--unified=3",
-      fromRevision,
-      toRevision,
-    ];
-    if (cleanPath) args.push("--", cleanPath);
-    const result = await this._requireSuccess(
-      connectionId,
-      args,
-      options,
-      { operation: "compare", from: fromRevision, to: toRevision, path: cleanPath },
-    );
-    const parsed = parseUnifiedDiff(result.stdout, {
-      fallbackPath: cleanPath,
-      truncated: result.outputTruncated || result.stdoutTruncated,
-    });
-    const truncated = Boolean(parsed.truncated || result.outputTruncated || result.stdoutTruncated);
-    return {
-      connectionId,
-      ...repository,
-      from: fromRevision,
-      to: toRevision,
-      requestedFrom: fromClean,
-      requestedTo: toClean,
-      path: cleanPath,
-      clean: parsed.files.length === 0,
-      files: parsed.files,
-      truncated,
-      omittedLines: parsed.omittedLines || 0,
-      notice: truncated
-        ? "Git comparison output exceeded the configured limit; retained content is incomplete."
-        : null,
-      exitCode: result.exitCode,
-      durationMs: result.durationMs,
-      stdoutBytes: result.stdoutBytes,
-      stderr: result.stderr || "",
-    };
-  }
-
   async checkouts(connectionId, { timeoutMs, maxOutputBytes, signal, checkoutPath } = {}) {
-    const options = { timeoutMs, maxOutputBytes, signal, checkoutPath };
+    const capabilities = await this._getCapabilities(connectionId, { timeoutMs, signal });
+    const options = { timeoutMs, maxOutputBytes, signal, checkoutPath, capabilities };
     const repository = await this.discoverRepository(connectionId, options);
     if (!repository.isRepository) {
       return {
@@ -1326,13 +1594,37 @@ export class GitService {
         checkouts: [],
       };
     }
-    const result = await this._requireSuccess(
-      connectionId,
-      ["worktree", "list", "--porcelain", "-z"],
-      options,
-      { operation: "checkouts" },
-    );
-    const worktrees = parseWorktrees(result.stdout);
+    let result = { exitCode: 0, durationMs: repository.durationMs ?? 0, outputTruncated: false, stdoutTruncated: false };
+    let worktrees;
+    if (capabilities.worktreePorcelainZ) {
+      result = await this._requireSuccess(
+        connectionId,
+        ["worktree", "list", "--porcelain", "-z"],
+        options,
+        { operation: "checkouts" },
+      );
+      worktrees = parseWorktrees(result.stdout);
+    } else if (capabilities.worktreePorcelain) {
+      result = await this._requireSuccess(
+        connectionId,
+        ["worktree", "list", "--porcelain"],
+        options,
+        { operation: "checkouts" },
+      );
+      worktrees = parseWorktreesPorcelainLines(result.stdout);
+    } else {
+      const [head, branch] = await Promise.all([
+        this._readHeadOid(connectionId, options),
+        this._readSymbolicHead(connectionId, options),
+      ]);
+      worktrees = [{
+        path: repository.repositoryRoot,
+        head,
+        branch,
+        detached: Boolean(head && !branch),
+        bare: false,
+      }];
+    }
     const workspaceRecords = this.manager?.store?.listWorkspaces
       ? await this.manager.store.listWorkspaces()
       : [];
@@ -1429,10 +1721,41 @@ function parseWorktrees(stdout) {
   return worktrees;
 }
 
+function parseWorktreesPorcelainLines(stdout) {
+  const worktrees = [];
+  let current = null;
+  for (const rawLine of String(stdout || "").split(/\r?\n/u)) {
+    const line = rawLine.replace(/\r$/u, "");
+    if (!line) {
+      if (current?.path) worktrees.push(current);
+      current = null;
+      continue;
+    }
+    if (line.startsWith("worktree ")) {
+      if (current?.path) worktrees.push(current);
+      current = { path: line.slice("worktree ".length) };
+      continue;
+    }
+    if (!current) continue;
+    if (line.startsWith("HEAD ")) current.head = line.slice(5);
+    else if (line.startsWith("branch ")) current.branch = line.slice(7);
+    else if (line === "detached") current.detached = true;
+    else if (line === "bare") current.bare = true;
+    else if (line.startsWith("locked") && !current.locked) current.locked = line.slice(6).trim() || "locked";
+    else if (line.startsWith("prunable") && !current.prunable) current.prunable = line.slice(8).trim() || "prunable";
+  }
+  if (current?.path) worktrees.push(current);
+  return worktrees;
+}
+
 export const GIT_PARSERS_FOR_TEST = {
   cleanRelativePath,
+  parseGitVersion,
+  gitCapabilitiesForVersion,
+  parsePorcelainV1,
   parsePorcelainV2,
   parseUnifiedDiff,
   parseLog,
   parseWorktrees,
+  parseWorktreesPorcelainLines,
 };

@@ -32,7 +32,6 @@ export class DiagnosticService {
     mirrors = null,
     forwards = null,
     memory = null,
-    skills = null,
   }) {
     this.manager = manager;
     this.credentialStore = credentialStore;
@@ -43,7 +42,6 @@ export class DiagnosticService {
     this.mirrors = mirrors;
     this.forwards = forwards;
     this.memory = memory;
-    this.skills = skills;
   }
 
   async health(targetId = null) {

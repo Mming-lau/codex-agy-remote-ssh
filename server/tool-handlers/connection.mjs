@@ -1,10 +1,17 @@
 import { createHash } from "node:crypto";
 import { requireConfirm } from "./common.mjs";
+import { RemoteError } from "../errors.mjs";
 
-async function openWorkbench({ input }) {
+async function openWorkbench({ input, runtime }) {
+  const workspaceId = input.workspaceId || runtime.project?.workspaceId || null;
+  const binding = workspaceId ? await runtime.store.getConnectionForWorkspace(workspaceId) : null;
+  if (binding && input.connectionId && input.connectionId !== binding.connectionId) {
+    throw new RemoteError("WORKSPACE_CONNECTION_MISMATCH", "Workspace and connection do not match");
+  }
   return {
     opened: true,
-    connectionId: input.connectionId || null,
+    workspaceId,
+    connectionId: binding?.connectionId || input.connectionId || null,
     path: input.path || null,
   };
 }
@@ -54,7 +61,10 @@ export const CONNECTION_TOOL_HANDLERS = Object.freeze({
 
   remote_list_connections: async ({ runtime }) => runtime.manager.listConnections(),
 
-  remote_list_workspaces: async ({ runtime }) => runtime.manager.listWorkspaces(),
+  remote_list_workspaces: async ({ runtime }) => {
+    const result = await runtime.manager.listWorkspaces();
+    return runtime.project ? { ...result, bound: true } : result;
+  },
 
   remote_add_workspace: async ({ runtime, input }) => {
     const workspace = await runtime.store.addWorkspace(input);
@@ -63,23 +73,23 @@ export const CONNECTION_TOOL_HANDLERS = Object.freeze({
 
   remote_remove_workspace: async ({ runtime, input }) => {
     requireConfirm(input);
+    const binding = await runtime.store.getConnectionForWorkspace(input.workspaceId);
+    if (binding.workspace?.isDefault) return runtime.store.removeWorkspace(input.workspaceId);
+    await CONNECTION_TOOL_HANDLERS.remote_close_workspace({ runtime, input });
     return runtime.store.removeWorkspace(input.workspaceId);
   },
+
+  remote_workspace_preferences: ({ runtime, input }) => runtime.store.updateWorkspacePreferences(input),
 
   remote_close_workspace: async ({ runtime, input }) => {
     requireConfirm(input);
     runtime.execJobs.abortWorkspace(input.workspaceId);
-    await runtime.lsp.closeWorkspace(input.workspaceId);
-    await runtime.forwards.closeWorkspace(input.workspaceId);
+    runtime.searchJobs.abortWorkspace(input.workspaceId);
     runtime.mirrors.watchStop(input.workspaceId);
-    for (const job of [...runtime.searchJobs.jobs.values()]) {
-      if (job.workspaceId === input.workspaceId) runtime.searchJobs.cancel(job.id);
-    }
-    for (const transfer of [...runtime.transfers.jobs.values()]) {
-      if (transfer.workspaceId === input.workspaceId && transfer.state === "active") {
-        await runtime.transfers.cancel(transfer.id).catch(() => {});
-      }
-    }
+    await Promise.all([
+      runtime.forwards.closeWorkspace(input.workspaceId),
+      runtime.transfers.abortWorkspace(input.workspaceId),
+    ]);
     return runtime.manager.closeWorkspace(input.workspaceId);
   },
 
@@ -118,9 +128,6 @@ export const CONNECTION_TOOL_HANDLERS = Object.freeze({
   },
 
   remote_list_ssh_config: listSshConfig,
-
-  remote_inspect_ssh_config: async ({ runtime, input }) =>
-    runtime.manager.inspectSshAlias(input.alias),
 
   remote_connect: async ({ runtime, request }) => runtime.manager.connect(request.targetId),
 

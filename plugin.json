@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
-  "name": "remote-ssh-workbench",
-  "version": "1.0.0",
+  "name": "codex-remote-ssh",
+  "version": "2.0.2",
   "description": "Multi-workspace SSH/SFTP files with safe authentication, PTY terminals, bounded commands, read-only Git, mirrors, forwarding, memory, remote Skills, and diagnostics for Codex.",
   "author": {
     "name": "Community"
@@ -36,7 +36,7 @@
         ],
         "composerIcon": "./assets/icon.svg",
         "logo": "./assets/icon.svg",
-        "brandColor": "#087F5B",
+        "brandColor": "#2563EB",
         "defaultPrompt": [
           "Open Remote SSH Workbench and help me edit files on my server.",
           "Connect to my SSH project and show the remote file tree."
