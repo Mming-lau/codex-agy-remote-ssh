@@ -49,7 +49,7 @@ function tabMenu(event, doc) {
       void copyPathText(doc.path + suffix);
     } },
     { separator: true },
-    { label: t(shareLocation ? "Stop sharing editor location" : "Share editor location with Codex"), icon: "file", run: () => {
+    { label: shareLocation ? t("Stop sharing editor location") : t("Share editor location with {host}", { host: hostBrand() }), icon: "file", disabled: !supportsModelContext(), run: () => {
       shareLocation = !shareLocation;
       clearTimeout(locationTimer);
       void publishWorkspaceContext();

@@ -6,6 +6,7 @@ import {
 } from "./ui-resource.mjs";
 import { asRemoteError } from "./errors.mjs";
 import { buildInstructions } from "./instructions.mjs";
+import { isModelVisibleTool } from "./project.mjs";
 import { VERSION } from "./version.mjs";
 
 const SUPPORTED_VERSIONS = [
@@ -26,10 +27,13 @@ export class McpServer {
   constructor({ backend, uiLoader, version = VERSION, authBroker = null }) {
     this.backend = backend;
     this.authBroker = authBroker;
-    this.uiLoader = uiLoader || (() => loadWorkbenchUi(authBroker));
+    const host = backend?.host || "codex";
+    this.host = host;
+    this.uiLoader = uiLoader || (() => loadWorkbenchUi(authBroker, { host }));
     this.version = version;
     const tools = this.backend.list();
-    this.instructions = buildInstructions(Array.isArray(tools) ? tools.length : 0, this.backend.project);
+    const visibleCount = Array.isArray(tools) ? tools.filter(isModelVisibleTool).length : 0;
+    this.instructions = buildInstructions(visibleCount, this.backend.project);
   }
 
   async handleMessage(message, context = {}) {
@@ -60,7 +64,7 @@ export class McpServer {
             resources: { subscribe: false, listChanged: false },
             logging: {},
           },
-          serverInfo: { name: "codex-remote-ssh", version: this.version },
+          serverInfo: { name: "codex-agy-remote-ssh", version: this.version },
           instructions: this.instructions,
         },
       };
@@ -125,7 +129,7 @@ export class McpServer {
       return {
         jsonrpc: "2.0",
         id,
-        result: { contents: uiResourceContents(UI_URI, html, this.authBroker) },
+        result: { contents: uiResourceContents(UI_URI, html, this.authBroker, { host: this.host }) },
       };
     }
     if (method === "completion/complete") {

@@ -1,11 +1,11 @@
 {
-  "name": "codex-remote-ssh",
+  "name": "codex-agy-remote-ssh",
   "interface": {
     "displayName": "Remote SSH Workbench"
   },
   "plugins": [
     {
-      "name": "codex-remote-ssh",
+      "name": "codex-agy-remote-ssh",
       "source": {
         "source": "local",
         "path": "."

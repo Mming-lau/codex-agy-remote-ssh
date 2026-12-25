@@ -9,6 +9,24 @@ import { VERSION } from "./version.mjs";
 const entry = fileURLToPath(new URL("./main.mjs", import.meta.url));
 const base = path.join(os.homedir(), "RemoteProjects");
 const invalidName = /[<>:"/\\|?*\x00-\x1f\x7f]|\.$/u;
+export const PLUGIN_NAME = "codex-agy-remote-ssh";
+
+export function resolveHost(explicitHost = null, env = process.env) {
+  if (explicitHost !== undefined && explicitHost !== null && explicitHost !== "") {
+    const normalized = String(explicitHost).trim().toLowerCase();
+    if (normalized === "antigravity" || normalized === "agy") return "antigravity";
+    if (normalized === "codex") return "codex";
+    throw new RemoteError("INVALID_PROJECT", "Expected --host codex|antigravity");
+  }
+  if (
+    env?.AGY_REMOTE_DATA_DIR ||
+    env?.ANTIGRAVITY_LS_ADDRESS ||
+    env?.ELECTRON_RUN_AS_NODE === "1"
+  ) {
+    return "antigravity";
+  }
+  return "codex";
+}
 
 function target(workspace, connection) {
   return JSON.stringify([workspace.id, workspace.root, connection.id, connection.host,
@@ -17,12 +35,64 @@ function target(workspace, connection) {
 
 export function projectOptions(args) {
   if (args.length === 0) return {};
-  const [flag, workspaceId, key, dataDir] = args;
-  if (args.length !== 4 || flag !== "--project" || !workspaceId ||
-      !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/u.test(key) || !path.isAbsolute(dataDir)) {
+  const result = {};
+  let index = 0;
+  while (index < args.length) {
+    const arg = args[index];
+    if (arg === "--host") {
+      if (index + 1 >= args.length || !args[index + 1]) {
+        throw new RemoteError("INVALID_PROJECT", "Expected --host codex|antigravity");
+      }
+      result.host = resolveHost(args[index + 1]);
+      index += 2;
+      continue;
+    }
+    if (arg?.startsWith("--host=")) {
+      const value = arg.slice("--host=".length);
+      if (!value) {
+        throw new RemoteError("INVALID_PROJECT", "Expected --host=codex|antigravity");
+      }
+      result.host = resolveHost(value);
+      index += 1;
+      continue;
+    }
+    if (arg === "--data-dir") {
+      if (index + 1 >= args.length || !args[index + 1]) {
+        throw new RemoteError("INVALID_PROJECT", "Expected --data-dir <dataDirectory>");
+      }
+      result.dataDir = path.resolve(args[index + 1]);
+      index += 2;
+      continue;
+    }
+    if (arg?.startsWith("--data-dir=")) {
+      const dir = arg.slice("--data-dir=".length);
+      if (!dir) {
+        throw new RemoteError("INVALID_PROJECT", "Expected --data-dir=<dataDirectory>");
+      }
+      result.dataDir = path.resolve(dir);
+      index += 1;
+      continue;
+    }
+    if (arg === "--project") {
+      const workspaceId = args[index + 1];
+      const key = args[index + 2];
+      const dataDir = args[index + 3];
+      if (
+        index + 3 >= args.length ||
+        !workspaceId ||
+        !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/u.test(key) ||
+        !path.isAbsolute(dataDir)
+      ) {
+        throw new RemoteError("INVALID_PROJECT", "Expected --project <workspaceId> <bindingId> <dataDirectory>");
+      }
+      result.dataDir = dataDir;
+      result.project = { workspaceId, key };
+      index += 4;
+      continue;
+    }
     throw new RemoteError("INVALID_PROJECT", "Expected --project <workspaceId> <bindingId> <dataDirectory>");
   }
-  return { dataDir, project: { workspaceId, key } };
+  return result;
 }
 
 export function verifyProject(project, data) {
@@ -35,7 +105,15 @@ export function verifyProject(project, data) {
   return { workspaceId: workspace.id, connectionId: connection.id };
 }
 
-function projectConfig(workspaceId, key, dataDir, script = entry, runtime = process.execPath) {
+function projectPluginManifest() {
+  return `${JSON.stringify({
+    name: PLUGIN_NAME,
+    displayName: "Remote SSH Workbench (SSH Project)",
+    description: "Bound SSH project launcher generated locally by Remote SSH Workbench.",
+  }, null, 2)}\n`;
+}
+
+function codexProjectConfig(workspaceId, key, dataDir, script = entry, runtime = process.execPath) {
   // Use the plugin's server name so the trusted project overrides its default registration.
   return [
     "# Remote SSH Workbench. Generated locally. No remote runtime required.",
@@ -46,6 +124,26 @@ function projectConfig(workspaceId, key, dataDir, script = entry, runtime = proc
     "required = true",
     "",
   ].join("\n");
+}
+
+function antigravityProjectConfig(
+  workspaceId,
+  key,
+  dataDir,
+  script = entry,
+  runtime = process.execPath,
+  electronRunAsNode = process.env.ELECTRON_RUN_AS_NODE === "1",
+) {
+  // Use the global plugin's name and server name so the workspace plugin
+  // overrides the default global registration in Antigravity.
+  const server = {
+    command: runtime,
+    args: [script, "--host", "antigravity", "--project", workspaceId, key, path.resolve(dataDir)],
+  };
+  if (electronRunAsNode) {
+    server.env = { ELECTRON_RUN_AS_NODE: "1" };
+  }
+  return `${JSON.stringify({ mcpServers: { remoteWorkbench: server } }, null, 2)}\n`;
 }
 
 const instructions = [
@@ -64,17 +162,30 @@ function launcherVersion(record) {
   return /^\d+\.\d+\.\d+$/u.test(version) ? version : null;
 }
 
-export function projectInfo(workspace, connection, directory = base) {
+function recordHost(record, fallbackHost = "codex") {
+  if (record?.host === "antigravity") return "antigravity";
+  if (record?.host === "codex") return "codex";
+  if (typeof record?.electronRunAsNode === "boolean") return "antigravity";
+  return fallbackHost === "antigravity" ? "antigravity" : "codex";
+}
+
+export function projectInfo(workspace, connection, directory = base, host = "codex") {
   const record = workspace.project;
+  const effectiveHost = record ? recordHost(record, host) : (host === "antigravity" ? "antigravity" : "codex");
   const name = record?.name || (workspace.name || workspace.id).replace(/[<>:"/\\|?*\x00-\x1f\x7f]/gu, "-")
     .slice(0, 64).trim().replace(/\.+$/u, "") || "workspace";
   const entryVersion = launcherVersion(record);
+  const currentElectron = process.env.ELECTRON_RUN_AS_NODE === "1";
   const targetChanged = Boolean(record && record.target !== target(workspace, connection));
-  const outdated = Boolean(record && (record.entry !== entry || (record.runtime && record.runtime !== process.execPath)
-    || (entryVersion && entryVersion !== VERSION)));
+  const outdated = Boolean(record && (
+    record.entry !== entry ||
+    (record.runtime && record.runtime !== process.execPath) ||
+    (effectiveHost === "antigravity" && typeof record.electronRunAsNode === "boolean" && record.electronRunAsNode !== currentElectron) ||
+    (entryVersion && entryVersion !== VERSION)
+  ));
   const newer = entryVersion && entryVersion.localeCompare(VERSION, "en", { numeric: true }) > 0;
   return {
-    name, directory, path: record ? path.join(directory, "[SSH] " + name) : null,
+    name, directory, host: effectiveHost, path: record ? path.join(directory, "[SSH] " + name) : null,
     stale: targetChanged || outdated, targetChanged, entryVersion, currentVersion: VERSION,
     canUpgrade: !targetChanged && outdated && !newer,
     canRestore: !targetChanged && !outdated && Boolean(record?.previous),
@@ -83,7 +194,8 @@ export function projectInfo(workspace, connection, directory = base) {
   };
 }
 
-export async function createProject(workspace, connection, dataDir, input, directory = base) {
+export async function createProject(workspace, connection, dataDir, input, directory = base, host = "codex") {
+  const effectiveHost = host === "antigravity" ? "antigravity" : "codex";
   const name = typeof input === "string" ? input.trim() : "";
   if (!name || name.length > 64 || invalidName.test(name) || name === "." || name === "..") {
     throw new RemoteError("INVALID_PROJECT_NAME", "Enter a valid project name of up to 64 characters.");
@@ -102,12 +214,37 @@ export async function createProject(workspace, connection, dataDir, input, direc
     throw new RemoteError("PROJECT_EXISTS", "Folder already exists. Choose another name.");
   }
   // Never replace or remove user files. Until the record is saved, the new server fails closed.
-  const config = path.join(folder, ".codex");
-  await fs.mkdir(config, { mode: 0o700 });
   const options = { encoding: "utf8", mode: 0o600, flag: "wx" };
   await fs.writeFile(path.join(folder, "AGENTS.md"), instructions, options);
-  await fs.writeFile(path.join(config, "config.toml"), projectConfig(workspace.id, key, dataDir), options);
-  return { name, key, target: target(workspace, connection), entry, version: VERSION, runtime: process.execPath };
+  if (effectiveHost === "antigravity") {
+    const agentsDir = path.join(folder, ".agents");
+    const pluginsDir = path.join(agentsDir, "plugins");
+    const pluginDir = path.join(pluginsDir, PLUGIN_NAME);
+    await fs.mkdir(agentsDir, { mode: 0o700 });
+    await fs.mkdir(pluginsDir, { mode: 0o700 });
+    await fs.mkdir(pluginDir, { mode: 0o700 });
+    const electronRunAsNode = process.env.ELECTRON_RUN_AS_NODE === "1";
+    await fs.writeFile(path.join(pluginDir, "plugin.json"), projectPluginManifest(), options);
+    await fs.writeFile(
+      path.join(pluginDir, "mcp_config.json"),
+      antigravityProjectConfig(workspace.id, key, dataDir, entry, process.execPath, electronRunAsNode),
+      options,
+    );
+    return {
+      name,
+      key,
+      host: "antigravity",
+      target: target(workspace, connection),
+      entry,
+      version: VERSION,
+      runtime: process.execPath,
+      electronRunAsNode,
+    };
+  }
+  const config = path.join(folder, ".codex");
+  await fs.mkdir(config, { mode: 0o700 });
+  await fs.writeFile(path.join(config, "config.toml"), codexProjectConfig(workspace.id, key, dataDir), options);
+  return { name, key, host: "codex", target: target(workspace, connection), entry, version: VERSION, runtime: process.execPath };
 }
 
 const modified = () => new RemoteError("PROJECT_MODIFIED", "Entry files changed or missing. No files replaced.");
@@ -124,30 +261,48 @@ async function checkLocal(file, expected) {
 }
 
 // Called only under the configuration lock, after revision and confirmation checks.
-export async function updateProject(workspace, connection, dataDir, action, directory = base, save) {
-  const info = projectInfo(workspace, connection, directory);
+export async function updateProject(workspace, connection, dataDir, action, directory = base, save, host = "codex") {
+  const info = projectInfo(workspace, connection, directory, host);
   const record = workspace.project;
+  const effectiveHost = info.host;
   const restoring = action === "restore";
   if (!(restoring ? info.canRestore : info.canUpgrade) || !record.name || invalidName.test(record.name) ||
       record.name !== record.name.trim() || !path.isAbsolute(record.entry)) {
     throw new RemoteError("PROJECT_CHANGED", "Check the current project and confirm again.");
   }
   const folder = info.path;
-  const config = path.join(folder, ".codex");
-  const file = path.join(config, "config.toml");
+  const isAgy = effectiveHost === "antigravity";
+  const agentsDir = path.join(folder, ".agents");
+  const pluginsDir = path.join(agentsDir, "plugins");
+  const configDir = isAgy ? path.join(pluginsDir, PLUGIN_NAME) : path.join(folder, ".codex");
+  const fileName = isAgy ? "mcp_config.json" : "config.toml";
+  const file = path.join(configDir, fileName);
+  const manifestText = isAgy ? projectPluginManifest() : null;
   const check = async expected => {
-    for (const dir of [directory, folder, config]) await checkLocal(dir);
+    const dirs = isAgy ? [directory, folder, agentsDir, pluginsDir, configDir] : [directory, folder, configDir];
+    for (const dir of dirs) await checkLocal(dir);
     await checkLocal(path.join(folder, "AGENTS.md"), instructions);
+    if (isAgy) await checkLocal(path.join(configDir, "plugin.json"), manifestText);
     await checkLocal(file, expected);
   };
-  const current = { entry: record.entry, runtime: record.runtime || process.execPath, version: info.entryVersion };
-  const next = restoring ? record.previous : { entry, runtime: process.execPath, version: VERSION };
-  const render = spec => projectConfig(workspace.id, record.key, dataDir, spec.entry, spec.runtime);
+  const currentElectron = process.env.ELECTRON_RUN_AS_NODE === "1";
+  const current = {
+    entry: record.entry,
+    runtime: record.runtime || process.execPath,
+    ...(isAgy ? { electronRunAsNode: typeof record.electronRunAsNode === "boolean" ? record.electronRunAsNode : currentElectron } : {}),
+    version: info.entryVersion,
+  };
+  const next = restoring
+    ? record.previous
+    : { entry, runtime: process.execPath, ...(isAgy ? { electronRunAsNode: currentElectron } : {}), version: VERSION };
+  const render = isAgy
+    ? spec => antigravityProjectConfig(workspace.id, record.key, dataDir, spec.entry, spec.runtime, spec.electronRunAsNode === true)
+    : spec => codexProjectConfig(workspace.id, record.key, dataDir, spec.entry, spec.runtime);
   const before = render(current), after = render(next);
   await check(before);
   const backup = restoring ? next.backup : randomUUID();
   if (!/^[a-f0-9-]{36}$/u.test(backup)) throw modified();
-  const backupPath = path.join(config, "config.toml." + backup + ".bak");
+  const backupPath = path.join(configDir, fileName + "." + backup + ".bak");
   const options = { encoding: "utf8", mode: 0o600, flag: "wx", flush: true };
   if (restoring) {
     await checkLocal(backupPath, after);
@@ -173,8 +328,16 @@ export async function updateProject(workspace, connection, dataDir, action, dire
     }
   }
   await replace(before, after);
-  workspace.project = { ...record, entry: next.entry, runtime: next.runtime, version: next.version,
-    revision: randomUUID(), previous: restoring ? null : { ...current, backup } };
+  workspace.project = {
+    ...record,
+    host: effectiveHost,
+    entry: next.entry,
+    runtime: next.runtime,
+    ...(isAgy ? { electronRunAsNode: next.electronRunAsNode === true } : {}),
+    version: next.version,
+    revision: randomUUID(),
+    previous: restoring ? null : { ...current, backup },
+  };
   try {
     await save();
   } catch (error) {
@@ -182,7 +345,7 @@ export async function updateProject(workspace, connection, dataDir, action, dire
     await replace(after, before);
     throw error;
   }
-  return projectInfo(workspace, connection, directory);
+  return projectInfo(workspace, connection, directory, effectiveHost);
 }
 
 // Only the local sidebar can manage launchers. In bound mode, reject global
@@ -207,6 +370,8 @@ export function bindInput(binding, name, input, scoped) {
   return normalized;
 }
 
+const APP_ONLY_VISIBILITY = Object.freeze({ ui: Object.freeze({ visibility: Object.freeze(["app"]) }) });
+
 // Codex adapters can lose every named argument on a root anyOf. Only change
 // discovery. Dispatch still validates the original schema and checks the pair.
 export function codexTools(definitions, bound = false) {
@@ -221,4 +386,47 @@ export function codexTools(definitions, bound = false) {
     }
     return { ...tool, inputSchema: schema };
   });
+}
+
+// Antigravity MCP Apps enforces SEP-1865 tool visibility: internal tools must
+// remain in tools/list with visibility: ["app"] so the UI iframe can invoke
+// them while the model only sees model-visible tools (26 unbound / 25 bound).
+export function antigravityTools(definitions, bound = false, { includeAppOnly = true } = {}) {
+  const result = [];
+  for (const tool of definitions) {
+    const isAppOnly = Boolean(
+      Array.isArray(tool._meta?.ui?.visibility) && !tool._meta.ui.visibility.includes("model"),
+    );
+    if (isAppOnly) {
+      if (includeAppOnly) result.push(tool);
+      continue;
+    }
+    if (bound && tool.name === "remote_list_workspaces") {
+      if (includeAppOnly) {
+        result.push({
+          ...tool,
+          _meta: {
+            ...(tool._meta || {}),
+            ui: { ...(tool._meta?.ui || {}), visibility: APP_ONLY_VISIBILITY.ui.visibility },
+          },
+        });
+      }
+      continue;
+    }
+    const schema = structuredClone(tool.inputSchema);
+    if (bound) {
+      delete schema.properties.workspaceId;
+      delete schema.properties.connectionId;
+    }
+    if (schema.anyOf?.every(option => option.required?.some(key => ["connectionId", "workspaceId"].includes(key)))) {
+      delete schema.anyOf;
+    }
+    result.push({ ...tool, inputSchema: schema });
+  }
+  return result;
+}
+
+export function isModelVisibleTool(tool) {
+  const visibility = tool?._meta?.ui?.visibility;
+  return !Array.isArray(visibility) || visibility.length === 0 || visibility.includes("model");
 }

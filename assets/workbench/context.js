@@ -11,7 +11,7 @@ function renderReferences() {
   tray.hidden = !items.length;
   tray.replaceChildren();
   if (!items.length) return;
-  tray.append("Codex · " + items.length + " ");
+  tray.append(hostBrand() + " · " + items.length + " ");
   for (const item of items) {
     const button = document.createElement("button");
     button.type = "button";
@@ -29,7 +29,7 @@ function renderReferences() {
 async function refreshReferences() {
   const current = captureView();
   renderReferences();
-  if (!await publishWorkspaceContext() && current()) toast(t("Could not update Codex context"), true);
+  if (!await publishWorkspaceContext() && current()) toast(t("Could not update {host} context", { host: hostBrand() }), true);
 }
 
 function addReference(path, text, range) {
@@ -45,5 +45,10 @@ function addReference(path, text, range) {
 }
 
 function fileReference(path) {
-  return { label: t("Add file reference to Codex"), icon: "file", run: () => addReference(path) };
+  return {
+    label: t("Add file reference to {host}", { host: hostBrand() }),
+    icon: "file",
+    disabled: !supportsModelContext(),
+    run: () => addReference(path),
+  };
 }

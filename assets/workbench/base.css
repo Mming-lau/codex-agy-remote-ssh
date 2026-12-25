@@ -17,8 +17,8 @@
   --warn-bg: color-mix(in srgb, var(--warn) 14%, var(--panel));
   --sidebar-bg: color-mix(in srgb, var(--panel-2) 52%, var(--bg));
   --shadow: var(--shadow-md, 0 12px 32px rgba(0, 0, 0, 0.24));
-  --mono: var(--font-code, var(--font-family-code, var(--font-mono, var(--font-family-mono, var(--codex-font-code, var(--codex-font-mono, var(--editor-font-family, ui-monospace, SFMono-Regular, Consolas, monospace)))))));
-  --sans: var(--font-sans, var(--font-family-sans, var(--font-ui, var(--font-family-ui, var(--font-body, var(--font-family-body, var(--codex-font-sans, system-ui, -apple-system, "Segoe UI", sans-serif)))))));
+  --mono: var(--font-code, var(--font-family-code, var(--font-mono, var(--font-family-mono, var(--codex-font-code, var(--codex-font-mono, var(--agy-font-code, var(--agy-font-mono, var(--editor-font-family, ui-monospace, SFMono-Regular, Consolas, monospace)))))))));
+  --sans: var(--font-sans, var(--font-family-sans, var(--font-ui, var(--font-family-ui, var(--font-body, var(--font-family-body, var(--codex-font-sans, var(--agy-font-sans, system-ui, -apple-system, "Segoe UI", sans-serif)))))))));
 }
 :root[data-theme="light"] { color-scheme: light; }
 :root[data-theme="dark"] { color-scheme: dark; }

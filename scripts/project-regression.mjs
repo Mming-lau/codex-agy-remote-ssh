@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { createAuthBroker } from "../server/auth-broker.mjs";
 import { ConfigStore } from "../server/config-store.mjs";
-import { projectOptions } from "../server/project.mjs";
+import { isModelVisibleTool, projectOptions } from "../server/project.mjs";
 import { VERSION } from "../server/version.mjs";
 import { RemoteManager } from "../server/remote-client.mjs";
 import { WorkbenchTools } from "../server/tools.mjs";
@@ -13,10 +13,16 @@ import { McpServer } from "../server/mcp-server.mjs";
 const root = await fs.mkdtemp(path.join(os.tmpdir(), "ssh-project-"));
 const dataDir = path.join(root, "local data");
 const projectDirectory = path.join(root, "项目");
-const source = new ConfigStore({ dataDir, projectDirectory });
+const source = new ConfigStore({ dataDir, projectDirectory, host: "codex" });
 const broker = await createAuthBroker({ manageProject: body => source.manageProject(body) });
 const instances = [];
 try {
+  assert.deepEqual(projectOptions(["--data-dir", dataDir]), { dataDir: path.resolve(dataDir) });
+  assert.deepEqual(projectOptions([`--data-dir=${dataDir}`]), { dataDir: path.resolve(dataDir) });
+  assert.deepEqual(projectOptions(["--host", "antigravity", "--data-dir", dataDir]), {
+    host: "antigravity",
+    dataDir: path.resolve(dataDir),
+  });
   const profile = await source.addConnection({ id: "demo", host: "example.invalid", root: "/other", username: "private-user" });
   const a = await source.addWorkspace({ connectionId: profile.id, root: "/alpha", name: "Alpha" });
   const b = await source.addWorkspace({ connectionId: profile.id, root: "/beta", name: "Beta" });
@@ -43,10 +49,10 @@ try {
     assert.doesNotMatch(text, /private-user|example\.invalid|\/alpha|\/beta/u);
     const [script, ...args] = JSON.parse(text.match(/^args = (.+)$/mu)[1]);
     await fs.access(script);
-    const store = new ConfigStore(projectOptions(args));
+    const store = new ConfigStore({ host: "codex", ...projectOptions(args) });
     await store.projectBinding();
     const manager = new RemoteManager({ store });
-    const tools = new WorkbenchTools({ manager, configStore: store });
+    const tools = new WorkbenchTools({ manager, configStore: store, host: "codex", codex: true });
     instances.push(tools);
     manager.readFile = async (id, file) => ({ workspaceId: id, content: file });
     const server = new McpServer({ backend: tools });
@@ -104,7 +110,7 @@ try {
   delete legacy.version;
   delete legacy.runtime;
   await fs.writeFile(source.filePath, JSON.stringify(doc));
-  const status = () => new ConfigStore({ dataDir, projectDirectory }).manageProject({ action: "status", workspaceId: c.id });
+  const status = () => new ConfigStore({ dataDir, projectDirectory, host: "codex" }).manageProject({ action: "status", workspaceId: c.id });
   const old = await status();
   assert.equal(old.entryVersion, "1.9.0");
   assert.equal(old.currentVersion, VERSION);
@@ -123,7 +129,7 @@ try {
   await assert.rejects(source.manageProject(upgrade), { code: "PROJECT_MODIFIED" });
   await fs.unlink(link);
   assert.deepEqual(await fs.readdir(folder), ["config.toml"]);
-  const failing = new ConfigStore({ dataDir, projectDirectory });
+  const failing = new ConfigStore({ dataDir, projectDirectory, host: "codex" });
   failing._save = async () => { throw new Error("disk full"); };
   await assert.rejects(failing.manageProject(upgrade), /disk full/u);
   assert.equal(await fs.readFile(file, "utf8"), previous);
@@ -164,6 +170,31 @@ try {
   assert(!(await status()).canUpgrade);
   await assert.rejects(source.manageProject({ ...upgrade, revision: recovered.revision }), { code: "PROJECT_CHANGED" });
   assert.equal(await fs.readFile(file, "utf8"), previous);
+
+  // Also verify Antigravity bound launcher creation, app-only visibility, and upgrade/restore.
+  const agySource = new ConfigStore({ dataDir, projectDirectory, host: "antigravity" });
+  const d = await agySource.addWorkspace({ connectionId: profile.id, root: "/delta", name: "Delta" });
+  const agyCreated = await agySource.manageProject({ workspaceId: d.id, action: "create", name: "agy-app", confirm: true, revision: null });
+  assert.equal(agyCreated.host, "antigravity");
+  const agyPluginDir = path.join(agyCreated.path, ".agents", "plugins", "codex-agy-remote-ssh");
+  assert.deepEqual((await fs.readdir(agyPluginDir)).sort(), ["mcp_config.json", "plugin.json"]);
+  const agyManifest = JSON.parse(await fs.readFile(path.join(agyPluginDir, "plugin.json"), "utf8"));
+  assert.equal(agyManifest.name, "codex-agy-remote-ssh");
+  const agyConfig = JSON.parse(await fs.readFile(path.join(agyPluginDir, "mcp_config.json"), "utf8"));
+  const [, ...agyArgs] = agyConfig.mcpServers.remoteWorkbench.args;
+  const agyBoundStore = new ConfigStore(projectOptions(agyArgs));
+  assert.equal(agyBoundStore.host, "antigravity");
+  await agyBoundStore.projectBinding();
+  const agyManager = new RemoteManager({ store: agyBoundStore });
+  const agyTools = new WorkbenchTools({ manager: agyManager, configStore: agyBoundStore, host: "antigravity", antigravity: true });
+  instances.push(agyTools);
+  const agyServer = new McpServer({ backend: agyTools });
+  const agyInit = await agyServer.handleMessage({ jsonrpc: "2.0", id: 1, method: "initialize" });
+  assert.equal(agyInit.result.serverInfo.name, "codex-agy-remote-ssh");
+  assert.match(agyInit.result.instructions, /25 model-visible/u);
+  assert.equal(agyTools.list().length, 49);
+  assert.equal(agyTools.list().filter(isModelVisibleTool).length, 25);
+  assert.deepEqual(agyTools.list().find(tool => tool.name === "remote_list_workspaces")?._meta?.ui?.visibility, ["app"]);
 } finally {
   for (const tools of instances) {
     await tools.close();

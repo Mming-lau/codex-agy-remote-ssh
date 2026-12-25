@@ -216,7 +216,7 @@ function renderSearchResults(result = {}) {
     button.addEventListener("contextmenu", event => {
       event.preventDefault();
       openActionMenu($("contextMenu"), [fileReference(match.path),
-        { label: t("Add match to Codex"), icon: "file", disabled: !match.line,
+        { label: t("Add match to {host}", { host: hostBrand() }), icon: "file", disabled: !match.line || !supportsModelContext(),
           run: () => addReference(match.path, match.snippet, { startLine: match.line, endLine: match.line }) }],
         event.clientX, event.clientY);
     });

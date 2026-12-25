@@ -2,10 +2,10 @@
   <img src="./assets/icon.svg" width="84" height="84" alt="Remote SSH Workbench" />
 </p>
 
-<h1 align="center">Remote SSH Workbench</h1>
+<h1 align="center">Remote SSH Workbench (<code>codex-agy-remote-ssh</code>)</h1>
 
 <p align="center">
-  Multi-workspace SSH/SFTP file explorer, code editor, offline xterm.js PTY terminal, read-only Git inspector, and workspace-bounded Agent tools for Codex Desktop.
+  Multi-workspace SSH/SFTP file explorer, code editor, offline xterm.js PTY terminal, read-only Git inspector, and workspace-bounded Agent tools for <strong>Codex Desktop</strong> &amp; <strong>Antigravity</strong>.
 </p>
 
 <p align="center">
@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  Current version: <code>2.0.2</code> · License: <strong>MIT</strong> · Node.js <code>&gt;= 22</code> · Offline-bundled UI
+  Current version: <code>2.1.0</code> · License: <strong>MIT</strong> · Node.js <code>&gt;= 22</code> · Offline-bundled UI
 </p>
 
 ---
@@ -41,21 +41,21 @@
 
 ## Highlights
 
+- **Dual-host native plugin (Codex Desktop & Antigravity)** — Ships one unified plugin bundle with Codex manifests (`.codex-plugin/plugin.json`, `.mcp.json`) and Antigravity manifests (`plugin.json`, `mcp_config.json`), SEP-1865 `visibility: ["app"]` tool partitioning, side-pane & global entrypoints, and automatic host theme/font/locale sync.
 - **Zero-config SSH discovery & multi-workspace sidebar** — Automatically reads `~/.ssh/config` (including `Include` directives, `ProxyJump`, and `ProxyCommand`). Open multiple remote directories across multiple hosts while sharing the underlying connection lifecycle, heartbeat, and bounded auto-reconnect.
 - **Safe interactive authentication** — Enforces strict `known_hosts` and pinned SHA-256 host-key verification. Passwords, key passphrases, and OTPs are collected exclusively through a private local UI channel — never sent to chat, tool arguments, logs, or plaintext config.
 - **Full-featured remote editor & preview** — Lazy-loaded paginated file tree, multi-tab editing, find/replace (`Ctrl+F` / `Ctrl+H`), encoding switching (`UTF-8`, `GBK`, `GB18030`, `Big5`, `UTF-16`), EOL/BOM preservation, live log tail/follow, offline Markdown rendering, and `highlight.js` syntax highlighting (including Verilog & SystemVerilog).
-- **Offline xterm.js PTY terminal & bounded commands** — Bundled `xterm.js` with Fit & Unicode 11 addons, bottom-docked split view (`Ctrl+\``), clickable file:line jump links, plus synchronous and cancellable background command jobs with real exit codes.
+- **Offline xterm.js PTY terminal & bounded commands** — Bundled `xterm.js` with Fit & Unicode 11 addons, bottom-docked split view (`Ctrl+\``), clickable `file:line` jump links, plus synchronous and cancellable background command jobs with real exit codes.
 - **Fast search & conflict-safe auto-refresh** — Uses `ripgrep` (falling back to batched GNU `find`/`grep` on legacy Linux hosts and bounded SFTP search). Automatically tracks open files and expanded folders with 3-way merge and revision-conflict protection.
 - **Read-only Git & workspace services** — Inspect status, staged/unstaged diffs, paginated commit history, branches, blame, and authorized worktrees without mutating repositories. Includes chunked SHA-256 transfers, explicit local mirrors, confirmed local/reverse port forwarding, opt-in encrypted shared memory, trusted remote Skills, and redacted diagnostics.
-- **SSH Project Launcher for offline / legacy Linux servers** — Bind a local launcher folder (`AGENTS.md` + `.codex/config.toml`) to a single remote SSH workspace so Codex runs entirely on your local machine without installing Codex or upgrading glibc on the server. Supports in-place upgrade and rollback.
-- **Host-native & completely offline** — Automatically follows Codex theme, fonts, font sizes, and locale (English / Simplified Chinese). Ships all runtime and UI dependencies offline with no `npm install` or runtime CDN calls.
+- **SSH Project Launcher for offline / legacy Linux servers** — Bind a local launcher folder to a single remote SSH workspace (`.codex/config.toml` on Codex or `.agents/plugins/codex-agy-remote-ssh/` on Antigravity) so the client runs entirely on your local machine without installing a remote agent or upgrading glibc. Supports in-place upgrade and rollback.
 
 ---
 
 ## Requirements
 
-- **Codex Desktop** with plugin, MCP Apps, and sidebar entrypoint support
-- **Node.js 22+**
+- **Codex Desktop** (with plugin, MCP Apps, and sidebar entrypoint support) or **Antigravity** (with plugin & MCP Apps support)
+- **Node.js 22+** (or Antigravity's bundled `agy-node`)
 - **OpenSSH Client (`ssh`)** available on `PATH`
 - An SSH server with **SFTP** enabled (POSIX absolute path for workspace root)
 
@@ -65,46 +65,64 @@
 
 ## Installation
 
-### From GitHub
+### Codex Desktop
+
+**From GitHub:**
 
 ```powershell
-codex plugin marketplace add https://github.com/Mming-lau/codex-remote-ssh
-codex plugin add codex-remote-ssh@codex-remote-ssh
+codex plugin marketplace add https://github.com/Mming-lau/codex-agy-remote-ssh
+codex plugin add codex-agy-remote-ssh@codex-agy-remote-ssh
+```
+
+**From a local clone:**
+
+```powershell
+git clone https://github.com/Mming-lau/codex-agy-remote-ssh.git
+codex plugin marketplace add .\codex-agy-remote-ssh
+codex plugin add codex-agy-remote-ssh@codex-agy-remote-ssh
 ```
 
 Restart Codex and enable **Remote SSH Workbench** in the Plugins Directory.
 
-### From a Local Clone
+### Antigravity
+
+Clone directly into Antigravity's plugins directory (no `npm install` needed):
 
 ```powershell
-git clone https://github.com/Mming-lau/codex-remote-ssh.git
-codex plugin marketplace add .\codex-remote-ssh
-codex plugin add codex-remote-ssh@codex-remote-ssh
+# Windows (PowerShell)
+git clone https://github.com/Mming-lau/codex-agy-remote-ssh.git "$env:USERPROFILE\.gemini\config\plugins\codex-agy-remote-ssh"
 ```
+
+```bash
+# macOS / Linux
+git clone https://github.com/Mming-lau/codex-agy-remote-ssh.git ~/.gemini/config/plugins/codex-agy-remote-ssh
+```
+
+Then open **Customizations → Plugins** in Antigravity to verify **Remote SSH Workbench** is enabled. You can launch it from the left sidebar (`Remote SSH`), the side pane `+` menu, or by asking the agent to open Remote SSH Workbench.
 
 ---
 
 ## Quick Start
 
-1. Open **Remote SSH Workbench** from the Codex sidebar (or invoke `remote_open_workbench` in chat).
-2. Click the host/workspace picker at the top of the sidebar — hosts from `~/.ssh/config` appear automatically, or add a custom host manually.
+1. Open **Remote SSH Workbench** from the Codex sidebar or Antigravity side pane / left sidebar (or invoke `remote_open_workbench` in chat).
+2. Click the host/workspace picker at the top of the panel — hosts from `~/.ssh/config` appear automatically, or add a custom host manually.
 3. Browse or paste an absolute remote directory path and choose **Connect and use this folder**.
 4. On first connection to an unknown host, verify the displayed **SHA-256 fingerprint** before trusting.
 
 ### Binding a Dedicated SSH Project Launcher
 
-For air-gapped or older Linux servers (e.g. CentOS 7) that cannot run Codex directly:
+For air-gapped or older Linux servers (e.g. CentOS 7) that cannot run remote agent binaries directly:
 
 1. Select a saved remote workspace in the standard workbench, then open **SSH Project Entry** from the top connection menu.
-2. Create a local launcher folder (for example, `~/RemoteProjects/[SSH] demo-app` or `C:\Users\<you>\RemoteProjects\[SSH] demo-app`). Only `AGENTS.md` and `.codex/config.toml` are written locally — no source code or credentials are copied.
-3. Open that folder in Codex via **Select Project**. In bound mode, the server locks all 25 workspace tools to that single workspace and rejects mismatched targets.
+2. Create a local launcher folder (for example, `~/RemoteProjects/[SSH] demo-app` or `C:\Users\<you>\RemoteProjects\[SSH] demo-app`). Only `AGENTS.md` and the local host launcher config (`.codex/config.toml` for Codex, or `.agents/plugins/codex-agy-remote-ssh/` for Antigravity) are written — no source code or credentials are copied.
+3. Open that folder as a project/workspace in Codex or Antigravity. In bound mode, the server locks all 25 workspace tools to that single workspace and rejects mismatched targets.
 4. After upgrading the plugin, reopen the same menu in the standard workbench to **upgrade in place** (with automatic `.bak` backup) or **restore the previous launcher**.
 
 ---
 
 ## Agent Tools & Safety Model
 
-The server maintains 94 source implementations exposed as 49 MCP catalog tools: 26 model-visible tools for everyday engineering workflows and 23 internal tools reserved for the sidebar UI and host lifecycle.
+The server maintains 94 source implementations exposed as 49 MCP catalog tools: 26 model-visible tools for everyday engineering workflows and 23 internal tools reserved for the workbench UI and host lifecycle (annotated with `visibility: ["app"]` for Antigravity MCP Apps).
 
 | Category | Model-Visible Tools (26) |
 | --- | --- |
@@ -115,7 +133,7 @@ The server maintains 94 source implementations exposed as 49 MCP catalog tools: 
 
 ### Key Security & Operational Boundaries
 
-- **Session policy modes (`read-only` / `workspace-write` / `danger-full-access`)** — Policy elevation requires an explicit user confirmation in the sidebar policy control, which issues a single-use 60-second approval token; the model cannot self-elevate.
+- **Session policy modes (`read-only` / `workspace-write` / `danger-full-access`)** — Policy elevation requires an explicit user confirmation in the panel policy control, which issues a single-use 60-second approval token; the model cannot self-elevate.
 - **No credential persistence by default** — Passwords and passphrases are never stored in plaintext config; users may opt into in-memory retention or the OS credential store (Windows Credential Manager / Linux libsecret). OTPs are strictly single-use and never stored.
 - **Bounded operations & no silent overwrites** — File writes verify revisions (`REVISION_CONFLICT`), search/read/exec/Git outputs enforce strict byte and time budgets with explicit truncation flags, and Git tools are strictly read-only.
 
@@ -123,17 +141,17 @@ See [`skills/remote-ssh/SKILL.md`](./skills/remote-ssh/SKILL.md) for complete to
 
 ---
 
-## What's New in 2.0.2
+## What's New in 2.1.0
 
-- **v2.0.2**: Tightened code preview banner spacing aligned with the code frame, reordered editor toolbar actions (`New Terminal → Save → Source/Preview`), and wired UI/code font variables to follow Codex host typography automatically.
-- **v2.0.1**: Refined micro-duotone file tree & tab icons, upgraded empty-state welcome view with keyboard shortcut pills, added resizable sidebar splitter, and unified Git/Services panel styling.
-- **v2.0.0**: Pure UI visual overhaul on top of `1.10.0` (compact single-line workspace bar, segmented `Files / Git / Services` navigation, inline search toggles, seamless flat tabs, docked terminal splitter) with zero breaking server/tool contract changes.
+- **v2.1.0**: Renamed project to `codex-agy-remote-ssh` and added incremental **Antigravity** support while preserving 100% Codex compatibility: dual-host `plugin.json` + `mcp_config.json` (`agy-node`, `--host antigravity`, `--data-dir ${PLUGIN_DATA}`), SEP-1865 `visibility: ["app"]` tool catalog, `com.google.antigravity/ui` side-pane/global entrypoints and context pills, JSON-RPC `ping` & `toggle-aux-pane` / `open-link` handling, `ELECTRON_RUN_AS_NODE` propagation for OpenSSH askpass, dual-host SSH project launchers, and Antigravity font/capability adaptation.
+- **v2.0.2**: Tightened code preview banner spacing aligned with the code frame, reordered editor toolbar actions (`New Terminal → Save → Source/Preview`), and wired UI/code font variables to follow host typography automatically.
+- **v2.0.0 – v2.0.1**: Full UI visual overhaul on top of `1.10.0` (compact single-line workspace bar, segmented `Files / Git / Services` navigation, micro-duotone icons, resizable sidebar splitter, seamless flat tabs, docked terminal split).
 
 ---
 
 ## Local Validation
 
-No `npm install` is required. Verify module reachability, UI assembly, tool contracts, version consistency, and regression checks with:
+No `npm install` is required. Verify module reachability, dual-host UI assembly, tool contracts, version consistency, and regression checks with:
 
 ```powershell
 node scripts/check.mjs

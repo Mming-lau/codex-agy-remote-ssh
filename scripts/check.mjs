@@ -125,24 +125,39 @@ async function main() {
   await import("./stable-regression.mjs");
   await import("./project-regression.mjs");
   assert.match(VERSION, /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/u);
-  const [packageJson, pluginJson, codexPluginJson, readme, readmeZh, limits, html] = await Promise.all([
+  const [packageJson, pluginJson, codexPluginJson, mcpConfigJson, readme, readmeZh, limits, html, agyHtml] = await Promise.all([
     readJson("package.json"),
     readJson("plugin.json"),
     readJson(".codex-plugin/plugin.json"),
+    readJson("mcp_config.json"),
     fs.readFile(path.join(root, "README.md"), "utf8"),
     fs.readFile(path.join(root, "README.zh-CN.md"), "utf8"),
     fs.readFile(path.join(root, "docs/limits.md"), "utf8"),
-    loadWorkbenchUi(),
+    loadWorkbenchUi(null, { host: "codex" }),
+    loadWorkbenchUi(null, { host: "antigravity" }),
   ]);
+  assert.equal(packageJson.name, "codex-agy-remote-ssh", "package.json name must be codex-agy-remote-ssh");
   assert.equal(packageJson.version, VERSION, "package.json version must match server/version.mjs");
+  assert.equal(pluginJson.name, "codex-agy-remote-ssh", "plugin.json name must be codex-agy-remote-ssh");
   assert.equal(pluginJson.version, VERSION, "plugin.json version must match server/version.mjs");
+  assert.equal(pluginJson.logo, "assets/icon.svg", "plugin.json logo must point to assets/icon.svg");
+  assert.equal(codexPluginJson.name, "codex-agy-remote-ssh", ".codex-plugin/plugin.json name must be codex-agy-remote-ssh");
   assert.equal(codexPluginJson.version, VERSION, ".codex-plugin/plugin.json version must match server/version.mjs");
+  assert.ok(mcpConfigJson?.mcpServers?.remoteWorkbench, "mcp_config.json must declare remoteWorkbench");
+  assert.ok(
+    Array.isArray(mcpConfigJson.mcpServers.remoteWorkbench.args) &&
+    mcpConfigJson.mcpServers.remoteWorkbench.args.some((arg) => arg.includes("server/main.mjs")) &&
+    mcpConfigJson.mcpServers.remoteWorkbench.args.includes("antigravity"),
+    "mcp_config.json must launch server/main.mjs with --host antigravity",
+  );
   assert.equal(readme.includes(`Current version: <code>${VERSION}</code>`), true, "README.md must state current version");
   assert.equal(readme.includes("./README.zh-CN.md"), true, "README.md must link to README.zh-CN.md");
   assert.equal(readmeZh.includes(`当前版本：<code>${VERSION}</code>`), true, "README.zh-CN.md must state current version");
   assert.equal(readmeZh.includes("./README.md"), true, "README.zh-CN.md must link to README.md");
   assert.equal(limits.startsWith(`# Remote SSH 资源上限\n\n本文列出 ${VERSION} `), true);
   assert.equal(html.includes("__REMOTE_SSH_VERSION__"), false, "UI version placeholder must be rendered");
+  assert.equal(html.includes("__REMOTE_SSH_HOST__"), false, "UI host placeholder must be rendered");
+  assert.equal(agyHtml.includes('hostKind = "antigravity" === "antigravity"'), true, "Antigravity host mode must be rendered");
   assert.equal(html.includes(`version: "${VERSION}"`), true);
   assert.equal(html.includes("openEditorContextMenu"), true, "Editor context menu handler must be included");
   assert.equal(html.includes("openPreviewContextMenu"), true, "Preview context menu handler must be included");
@@ -196,6 +211,22 @@ async function main() {
       MODEL_TOOL_DEFINITIONS.some((item) => item.name === name),
       true,
       `Model-visible tool is missing: ${name}`,
+    );
+  }
+  const openWorkbenchTool = MODEL_TOOL_DEFINITIONS.find((item) => item.name === "remote_open_workbench");
+  assert.deepEqual(openWorkbenchTool?._meta?.["openai/ui"]?.entrypoints, [
+    { type: "global" },
+    { type: "thread" },
+  ]);
+  assert.deepEqual(openWorkbenchTool?._meta?.["com.google.antigravity/ui"]?.entrypoints, [
+    { type: "aux_pane", title: "Remote SSH", hideFloatingComposer: true },
+    { type: "global", title: "Remote SSH" },
+  ]);
+  for (const internalTool of INTERNAL_TOOL_DEFINITIONS) {
+    assert.deepEqual(
+      internalTool._meta?.ui?.visibility,
+      ["app"],
+      `Internal tool must declare app-only visibility for Antigravity: ${internalTool.name}`,
     );
   }
   for (const name of [

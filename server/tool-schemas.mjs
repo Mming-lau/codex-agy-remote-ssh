@@ -33,7 +33,7 @@ export const TOOL_DEFINITIONS = [];
 TOOL_DEFINITIONS.push({
   name: "remote_open_workbench",
   title: "Open Remote SSH Workbench",
-  description: "Open the Remote SSH file tree and editor in the Codex sidebar.",
+  description: "Open the Remote SSH file tree and editor in the Codex sidebar or Antigravity side pane.",
   inputSchema: objectSchema({ connectionId: idProp, path: pathProp }, []),
   annotations: { title: "Open Remote SSH Workbench", readOnlyHint: true, openWorldHint: false },
   _meta: UI_TOOL_META,
@@ -1300,7 +1300,7 @@ TOOL_DEFINITIONS.push({
 TOOL_DEFINITIONS.push({
   name: "remote_path_complete",
   title: "Complete remote workspace paths",
-  description: "List one remote directory level for a relative or workspace-absolute path without mirroring or modifying Codex native @ completion.",
+  description: "List one remote directory level for a relative or workspace-absolute path without mirroring or modifying host native @ completion.",
   inputSchema: objectSchema({
     connectionId: idProp,
     prefix: { type: "string", maxLength: 4096, default: "" },
@@ -1651,12 +1651,20 @@ function freezeSchema(value) {
   return Object.freeze(value);
 }
 
+const APP_ONLY_META = Object.freeze({
+  ui: Object.freeze({ visibility: Object.freeze(["app"]) }),
+});
+const directInternalNames = new Set(DIRECT_INTERNAL_TOOL_NAMES);
+
 const toolNames = new Set();
 for (const definition of TOOL_DEFINITIONS) {
   if (toolNames.has(definition.name)) {
     throw new Error(`Duplicate tool definition: ${definition.name}`);
   }
   if (definition.annotations) delete definition.annotations.title;
+  if (directInternalNames.has(definition.name)) {
+    definition._meta = APP_ONLY_META;
+  }
   toolNames.add(definition.name);
   freezeSchema(definition);
 }
@@ -1670,7 +1678,6 @@ for (const name of modelToolNames) {
   if (!toolNames.has(name)) throw new Error(`Unknown model-visible tool: ${name}`);
 }
 
-const directInternalNames = new Set(DIRECT_INTERNAL_TOOL_NAMES);
 if (directInternalNames.size !== DIRECT_INTERNAL_TOOL_NAMES.length) {
   throw new Error("Duplicate internal tool name");
 }
@@ -1703,6 +1710,7 @@ const genericToolDefinitions = Object.entries(ACTION_TOOLS).map(([name, actions]
       additionalProperties: true,
     },
     annotations: { readOnlyHint: false, openWorldHint: false },
+    _meta: APP_ONLY_META,
   };
   freezeSchema(definition);
   return Object.freeze(definition);

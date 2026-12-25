@@ -20,7 +20,9 @@ const authBroker = await createAuthBroker({
 });
 const manager = new RemoteManager({ store, authProvider: authBroker, credentialStore });
 const backend = new WorkbenchTools({
-  codex: true,
+  host: store.host,
+  codex: store.host === "codex",
+  antigravity: store.host === "antigravity",
   manager,
   configStore: store,
   audit,

@@ -20,6 +20,12 @@ export const UI_TOOL_META = {
   "openai/ui": {
     entrypoints: [{ type: "global" }, { type: "thread" }],
   },
+  "com.google.antigravity/ui": {
+    entrypoints: [
+      { type: "aux_pane", title: "Remote SSH", hideFloatingComposer: true },
+      { type: "global", title: "Remote SSH" },
+    ],
+  },
 };
 
 // Components share the sidebar module scope. Resolve only checked-in source
@@ -41,7 +47,8 @@ async function assembleSidebar() {
   return source.replace(/^[ ]*\/\/ @include ([a-z-]+\.js)$/gmu, () => parts[index++]);
 }
 
-export async function loadWorkbenchUi(authBroker = null) {
+export async function loadWorkbenchUi(authBroker = null, { host = "codex" } = {}) {
+  const effectiveHost = host === "antigravity" ? "antigravity" : "codex";
   const [html, ...assets] = await Promise.all([
     assembleSidebar(),
     ...XTERM_ASSETS.map((name) => fs.readFile(path.join(xtermDirectory, name), "utf8")),
@@ -54,6 +61,7 @@ export async function loadWorkbenchUi(authBroker = null) {
   const rendered = html
     .replace("__REMOTE_TOOL_ALIASES__", () => JSON.stringify(aliases))
     .replace("__REMOTE_SSH_VERSION__", () => VERSION)
+    .replace("__REMOTE_SSH_HOST__", () => effectiveHost)
     .replace(
       "<!-- REMOTE_SSH_XTERM_CSS -->",
       () => `<style id="xterm-styles">\n${css.replace(/<\/style/giu, "<\\/style")}\n</style>`,
@@ -86,7 +94,7 @@ export async function loadWorkbenchUi(authBroker = null) {
   );
 }
 
-export function uiResourceContents(uri, html, authBroker = null) {
+export function uiResourceContents(uri, html, authBroker = null, { host = "codex" } = {}) {
   return [
     {
       uri,
@@ -94,7 +102,7 @@ export function uiResourceContents(uri, html, authBroker = null) {
       text: html,
       _meta: {
         ui: {
-          prefersBorder: true,
+          prefersBorder: host !== "antigravity",
           availableDisplayModes: ["fullscreen"],
           csp: {
             connectDomains: authBroker?.origin ? [authBroker.origin] : [],

@@ -198,7 +198,7 @@ function renderServiceBody() {
               forwardId: forward.forwardId,
               path: "/",
             });
-            window.open(preview.url, "_blank", "noopener,noreferrer");
+            await openExternalUrl(preview.url);
             toast(preview.note);
           },
         });

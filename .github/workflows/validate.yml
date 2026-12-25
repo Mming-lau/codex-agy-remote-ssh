@@ -32,19 +32,19 @@ jobs:
       - name: Check out plugin
         uses: actions/checkout@v4
         with:
-          path: codex-remote-ssh
+          path: codex-agy-remote-ssh
       - name: Check out test suite
         uses: actions/checkout@v4
         with:
           repository: ${{ vars.REMOTE_SSH_TESTS_REPOSITORY }}
           token: ${{ secrets.REMOTE_SSH_TESTS_TOKEN || github.token }}
-          path: codex-remote-ssh-tests
+          path: codex-agy-remote-ssh-tests
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
       - name: Validate plugin contracts
-        working-directory: codex-remote-ssh
+        working-directory: codex-agy-remote-ssh
         run: node scripts/check.mjs
       - name: Run full plugin tests
-        working-directory: codex-remote-ssh-tests
+        working-directory: codex-agy-remote-ssh-tests
         run: node --import ./tests/support/source-alias-preload.mjs --test --test-concurrency=1 tests/*.test.mjs

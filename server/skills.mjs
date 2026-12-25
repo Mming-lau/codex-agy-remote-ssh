@@ -3,7 +3,7 @@ import path from "node:path";
 import { createHash, randomBytes } from "node:crypto";
 import { RemoteError } from "./errors.mjs";
 
-const SKILL_ROOTS = [".codex/skills", ".agents/skills", ".dsh/skills"];
+const SKILL_ROOTS = [".agents/skills", ".agent/skills", ".gemini/skills", ".codex/skills", ".dsh/skills"];
 const MAX_SKILLS = 100;
 const MAX_SKILL_BYTES = 256 * 1024;
 

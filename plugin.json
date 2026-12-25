@@ -1,12 +1,20 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
-  "name": "codex-remote-ssh",
-  "version": "2.0.2",
-  "description": "Multi-workspace SSH/SFTP files with safe authentication, PTY terminals, bounded commands, read-only Git, mirrors, forwarding, memory, remote Skills, and diagnostics for Codex.",
+  "name": "codex-agy-remote-ssh",
+  "displayName": "Remote SSH Workbench",
+  "version": "2.1.0",
+  "description": "Multi-workspace SSH/SFTP files with safe authentication, PTY terminals, bounded commands, read-only Git, mirrors, forwarding, memory, remote Skills, and diagnostics for Codex and Antigravity.",
   "author": {
     "name": "Community"
   },
   "license": "MIT",
+  "logo": "assets/icon.svg",
+  "repository": "https://github.com/Mming-lau/codex-agy-remote-ssh",
+  "suggestedPrompts": [
+    "Open Remote SSH Workbench and help me edit files on my server.",
+    "Connect to my SSH project and show the remote file tree.",
+    "Inspect the Git status and recent commits in my remote SSH workspace."
+  ],
   "keywords": [
     "ssh",
     "sftp",
@@ -19,13 +27,15 @@
     "pty",
     "authentication",
     "mirror",
-    "port-forwarding"
+    "port-forwarding",
+    "codex",
+    "antigravity"
   ],
   "extensions": {
     "com.openai": {
       "interface": {
         "displayName": "Remote SSH Workbench",
-      "shortDescription": "Browse, edit, terminal, and inspect remote projects over SSH.",
+        "shortDescription": "Browse, edit, terminal, and inspect remote projects over SSH.",
         "longDescription": "Automatically scan ~/.ssh/config, manage multiple SSH hosts and remote project directories in one compact sidebar, and keep independent file trees, edits, terminals, Git views, service panels, and refresh state for each workspace while sharing the underlying host connection lifecycle. Keep connections alive with heartbeat and bounded reconnect, preserve unsaved edits, use ssh2 or a controlled OpenSSH backend with strict host verification, collect passwords, passphrases, and OTP only through a private local prompt, optionally use a platform credential store, run bounded commands and offline xterm.js SSH PTYs, search with cancellable jobs, transfer large files in verified chunks, and auto-refresh loaded scope with conflict controls. Inspect repositories read-only including authorized worktrees/checkouts, manage explicit local mirrors and confirmed local/reverse forwards, use opt-in encrypted shared memory and trusted remote Skills, query remote paths without native host mutation, and review redacted local audit and health diagnostics.",
         "developerName": "Community",
         "category": "Developer Tools",

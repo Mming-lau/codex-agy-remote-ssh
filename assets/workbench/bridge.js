@@ -1,3 +1,19 @@
+let hostCapabilities = null;
+let hostKind = "__REMOTE_SSH_HOST__" === "antigravity" ? "antigravity" : "codex";
+
+function hostBrand() {
+  return hostKind === "antigravity" ? "Antigravity" : "Codex";
+}
+
+function supportsModelContext() {
+  if (!hostCapabilities) return true;
+  return Boolean(hostCapabilities.updateModelContext);
+}
+
+function supportsOpenLinks() {
+  return Boolean(hostCapabilities?.openLinks);
+}
+
 function rpcNotify(method, params) {
   window.parent.postMessage({ jsonrpc: "2.0", method, params }, "*");
 }
@@ -18,6 +34,10 @@ window.addEventListener("message", (event) => {
   if (event.source !== window.parent) return;
   const message = event.data;
   if (!message || message.jsonrpc !== "2.0") return;
+  if (message.method === "ping" && message.id !== undefined) {
+    window.parent.postMessage({ jsonrpc: "2.0", id: message.id, result: {} }, "*");
+    return;
+  }
   if (message.id !== undefined) {
     const pending = pendingRequests.get(message.id);
     if (!pending) return;
@@ -43,19 +63,23 @@ window.addEventListener("message", (event) => {
 });
 
 async function initializeBridge() {
-  const versions = ["2026-01-26", "2025-06-18"];
+  const versions = ["2026-01-26", "2025-11-25", "2025-06-18"];
   let lastError;
   for (const protocolVersion of versions) {
     try {
       const result = await rpcRequest(
         "ui/initialize",
         {
-          appInfo: { name: "codex-remote-ssh", version: "__REMOTE_SSH_VERSION__" },
+          appInfo: { name: "codex-agy-remote-ssh", version: "__REMOTE_SSH_VERSION__" },
           appCapabilities: { availableDisplayModes: ["inline", "fullscreen"] },
           protocolVersion,
         },
         6000,
       );
+      hostCapabilities = result?.hostCapabilities || null;
+      const reportedHost = String(result?.hostInfo?.name || "").toLowerCase();
+      if (reportedHost.includes("antigravity")) hostKind = "antigravity";
+      else if (reportedHost.includes("codex") || reportedHost.includes("openai")) hostKind = "codex";
       applyHostContext(result?.hostContext || {});
       rpcNotify("ui/notifications/initialized", {});
       return result;
@@ -68,6 +92,31 @@ async function initializeBridge() {
 
 const bridgeReady = initializeBridge();
 bridgeReady.catch(() => {});
+
+async function openExternalUrl(url) {
+  if (typeof url !== "string" || !/^https?:\/\//iu.test(url)) return false;
+  try {
+    await bridgeReady;
+    const aux = await rpcRequest(
+      "com.google.antigravity/toggle-aux-pane",
+      { tabType: "browserView", uri: url },
+      3000,
+    );
+    if (!aux?.isError) return true;
+  } catch {
+    // Host does not support aux pane browser preview or current surface is global.
+  }
+  if (supportsOpenLinks()) {
+    try {
+      await rpcRequest("ui/open-link", { url }, 3000);
+      return true;
+    } catch {
+      // Fall through to window.open.
+    }
+  }
+  window.open(url, "_blank", "noopener,noreferrer");
+  return true;
+}
 
 const CALL_TOOL_ALIASES = Object.freeze(__REMOTE_TOOL_ALIASES__);
 

@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "remoteWorkbench": {
+      "command": "agy-node",
+      "args": [
+        "${PLUGIN_ROOT}/server/main.mjs",
+        "--host",
+        "antigravity",
+        "--data-dir",
+        "${PLUGIN_DATA}"
+      ]
+    }
+  }
+}

@@ -412,11 +412,13 @@ function masterEnvironment(baseEnv, helper) {
   if (!helper) return { ...baseEnv };
   const inherited = String(baseEnv.NODE_OPTIONS || "").trim();
   const nodeOptions = `${inherited ? `${inherited} ` : ""}--import=${ASKPASS_HELPER_URL}`.trim();
+  const extra = process.env.ELECTRON_RUN_AS_NODE === "1" ? { ELECTRON_RUN_AS_NODE: "1" } : {};
   return {
     ...baseEnv,
+    ...extra,
     SSH_ASKPASS: process.execPath,
     SSH_ASKPASS_REQUIRE: "force",
-    DISPLAY: baseEnv.DISPLAY || "codex-remote-askpass",
+    DISPLAY: baseEnv.DISPLAY || "remote-ssh-askpass",
     NODE_OPTIONS: nodeOptions,
     REMOTE_SSH_ASKPASS: "1",
     REMOTE_SSH_ASKPASS_ENDPOINT: helper.endpoint,

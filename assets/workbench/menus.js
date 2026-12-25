@@ -265,7 +265,7 @@ function openEditorContextMenu(event) {
   const canSave = docIsDirty(doc) && online && !doc.saving;
   const items = [
     fileReference(doc.path),
-    { label: t("Share selected text with Codex"), icon: "file", disabled: !selectedText,
+    { label: t("Share selected text with {host}", { host: hostBrand() }), icon: "file", disabled: !selectedText || !supportsModelContext(),
       run: () => addReference(doc.path, selectedText, editorLocation()?.selection) },
     { separator: true },
     {
@@ -380,7 +380,7 @@ function openPreviewContextMenu(event) {
     ? selected.toString() : "";
   const items = [
     fileReference(doc.path),
-    { label: t("Share selected text with Codex"), icon: "file", disabled: !selection,
+    { label: t("Share selected text with {host}", { host: hostBrand() }), icon: "file", disabled: !selection || !supportsModelContext(),
       run: () => addReference(doc.path, selection) },
     {
       label: t("Copy"),
@@ -458,11 +458,14 @@ async function manageProjectEntry() {
         const restore = action === "restore";
         const label = restore ? t("Restore previous entry") : t("Update entry in place");
         const version = restore ? info.previousVersion : info.currentVersion;
+        const isAgyLauncher = (info.host || (typeof hostKind === "string" ? hostKind : "codex")) === "antigravity";
         const yes = await openModal({
           title: label, confirmText: label,
           message: [info.path, (info.entryVersion || t("Unknown version")) + " → " + (version || t("Unknown version")),
             restore ? t("Restore the previous configuration from its backup. The previous plugin must still be installed.")
-              : t("Back up and update .codex/config.toml. The folder and SSH target stay the same.")].join("\n"),
+              : t(isAgyLauncher
+                ? "Back up and update .agents/plugins/codex-agy-remote-ssh/mcp_config.json. The folder and SSH target stay the same."
+                : "Back up and update .codex/config.toml. The folder and SSH target stay the same.")].join("\n"),
         });
         if (!yes || !current()) return;
         await request(action, { revision: info.revision, confirm: true });
@@ -481,10 +484,13 @@ async function manageProjectEntry() {
     }
     let name = info.path ? info.name.slice(0, 60) + " (2)" : info.name;
     let issue = "";
+    const isAgyLauncher = (info.host || (typeof hostKind === "string" ? hostKind : "codex")) === "antigravity";
     while (current()) {
       const form = await openModal({
         title: t("Create SSH project entry"),
-        message: [target, info.directory, t("Create local AGENTS.md and .codex/config.toml only. Connect on demand without downloading sources."), info.path ? t("Creating a replacement revokes the old entry and keeps its folder.") : "", issue]
+        message: [target, info.directory, t(isAgyLauncher
+          ? "Create local AGENTS.md and .agents/plugins/codex-agy-remote-ssh/ only. Connect on demand without downloading sources."
+          : "Create local AGENTS.md and .codex/config.toml only. Connect on demand without downloading sources."), info.path ? t("Creating a replacement revokes the old entry and keeps its folder.") : "", issue]
           .filter(Boolean).join("\n"),
         fields: [{ name: "name", label: t("Project name after [SSH]"), value: name }],
         confirmText: t("Create"),
@@ -496,7 +502,9 @@ async function manageProjectEntry() {
         if (!current()) return;
         const copy = await openModal({
           title: t("SSH project entry created"),
-          message: created.path + "\n\n" + t("Add and trust this folder in the Codex project picker, then start a new chat in it."),
+          message: created.path + "\n\n" + t(isAgyLauncher
+            ? "Open this folder as a workspace in Antigravity, then start a new conversation in it."
+            : "Add and trust this folder in the Codex project picker, then start a new chat in it."),
           confirmText: t("Copy path"),
         });
         if (copy) await copyPathText(created.path);

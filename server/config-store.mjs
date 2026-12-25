@@ -3,7 +3,7 @@ import path from "node:path";
 import os from "node:os";
 import { randomBytes } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
-import { createProject, projectInfo, updateProject, verifyProject } from "./project.mjs";
+import { createProject, projectInfo, resolveHost, updateProject, verifyProject } from "./project.mjs";
 import { RemoteError } from "./errors.mjs";
 import { cleanString, expandHome, normalizeFingerprint, nowIso } from "./util.mjs";
 import { normalizePolicyMode } from "./remote-policy.mjs";
@@ -82,14 +82,21 @@ function validateIdentityFile(file) {
 }
 
 export class ConfigStore {
-  constructor({ dataDir, project = null, projectDirectory } = {}) {
+  constructor({ dataDir, project = null, projectDirectory, host } = {}) {
+    this.host = resolveHost(host);
     this.project = project;
     this.projectDirectory = projectDirectory;
+    const envDataDir = this.host === "antigravity"
+      ? (process.env.AGY_REMOTE_DATA_DIR || process.env.CODEX_REMOTE_DATA_DIR)
+      : (process.env.CODEX_REMOTE_DATA_DIR || process.env.AGY_REMOTE_DATA_DIR);
+    const defaultDir = this.host === "antigravity"
+      ? path.join(os.homedir(), ".gemini", "remote-ssh")
+      : path.join(os.homedir(), ".codex", "remote-ssh");
     this.dataDir =
       dataDir ||
-      process.env.CODEX_REMOTE_DATA_DIR ||
+      envDataDir ||
       process.env.PLUGIN_DATA ||
-      path.join(os.homedir(), ".codex", "remote-ssh");
+      defaultDir;
     this.filePath = path.join(this.dataDir, "config.json");
     this._data = null;
     this._queue = Promise.resolve();
@@ -137,23 +144,23 @@ export class ConfigStore {
       const workspace = data.workspaces.find(item => item.id === workspaceId);
       const connection = data.connections.find(item => item.id === workspace?.connectionId);
       if (!workspace || !connection) throw new RemoteError("WORKSPACE_NOT_FOUND", "Unknown workspace");
-      const current = projectInfo(workspace, connection, this.projectDirectory);
+      const current = projectInfo(workspace, connection, this.projectDirectory, this.host);
       if (action === "status") return current;
       if (confirm !== true || revision !== current.revision) {
         throw new RemoteError("PROJECT_CHANGED", "Check the current project and confirm again.");
       }
       if (action === "upgrade" || action === "restore") {
-        return updateProject(workspace, connection, this.dataDir, action, this.projectDirectory, () => this._save());
+        return updateProject(workspace, connection, this.dataDir, action, this.projectDirectory, () => this._save(), this.host);
       }
       if (action === "create") {
-        workspace.project = await createProject(workspace, connection, this.dataDir, name, this.projectDirectory);
+        workspace.project = await createProject(workspace, connection, this.dataDir, name, this.projectDirectory, this.host);
       } else if (action === "unlink" && workspace.project) {
         delete workspace.project;
       } else {
         throw new RemoteError("INVALID_ARGUMENT", "Unknown project operation");
       }
       await this._save();
-      return projectInfo(workspace, connection, this.projectDirectory);
+      return projectInfo(workspace, connection, this.projectDirectory, this.host);
     });
   }
 

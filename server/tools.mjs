@@ -13,7 +13,7 @@ import { CompletionService } from "./completion.mjs";
 import { DiagnosticService } from "./diagnostics.mjs";
 import { RemoteEnvironmentService } from "./environment-info.mjs";
 import { validateToolInput } from "./input-validation.mjs";
-import { bindInput, codexTools } from "./project.mjs";
+import { antigravityTools, bindInput, codexTools } from "./project.mjs";
 import { ToolRequestContext } from "./request-context.mjs";
 import { projectResult, toolResultText } from "./tool-results.mjs";
 import { findToolHandler } from "./tool-handlers/index.mjs";
@@ -44,13 +44,18 @@ export class WorkbenchTools {
     operatorApprovals = null,
     env = process.env,
     codex = false,
+    antigravity = false,
+    host = null,
   }) {
     this.manager = manager;
     this.store = configStore || manager.store;
     this.project = this.store.project || null;
-    this.catalog = this.project || codex
-      ? codexTools(MODEL_TOOL_DEFINITIONS, Boolean(this.project))
-      : MODEL_TOOL_DEFINITIONS;
+    this.host = host || (antigravity ? "antigravity" : codex ? "codex" : this.store?.host || "codex");
+    this.catalog = this.host === "antigravity"
+      ? antigravityTools(MCP_TOOL_DEFINITIONS, Boolean(this.project), { includeAppOnly: true })
+      : this.project || codex
+        ? codexTools(MODEL_TOOL_DEFINITIONS, Boolean(this.project))
+        : MODEL_TOOL_DEFINITIONS;
     this.sshAliases = sshAliases;
     this.sshConfigCache = null;
     this.audit = audit || new AuditLog({ dataDir: this.store.dataDirectory });

@@ -1,6 +1,6 @@
 {
-  "name": "codex-remote-ssh",
-  "version": "2.0.2",
+  "name": "codex-agy-remote-ssh",
+  "version": "2.1.0",
   "description": "Multi-workspace SSH/SFTP files, safe authentication, offline xterm.js PTYs, commands, read-only Git, mirrors, forwarding, memory, remote Skills, and diagnostics.",
   "author": {
     "name": "Community"

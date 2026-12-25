@@ -1600,7 +1600,7 @@
         for (const id of ["searchInput"]) {
           $(id).disabled = true;
         }
-        showBanner(t("Open this panel from Codex so the MCP Apps bridge can connect."));
+        showBanner(t("Open this panel from {host} so the MCP Apps bridge can connect.", { host: hostBrand() }));
         setStatus(t("Bridge unavailable"));
       }
     }

@@ -510,12 +510,31 @@ async function publishWorkspaceContext() {
       : "No Remote SSH workspace is selected in this conversation.";
   try {
     await bridgeReady;
+    if (!supportsModelContext()) return false;
+    const pillLabel = current
+      ? `Remote SSH · ${current.name}${attached.length ? ` (+${attached.length})` : ""}`
+      : "Remote SSH";
+    const pillDescription = current
+      ? `${root || knownRoot || "~"} (${current.host}) · ${policyMode || "workspace-write"}`
+      : "No Remote SSH workspace selected";
+    const content = !current && !attached.length
+      ? []
+      : [{
+          type: "text",
+          text: text + "\nPolicy: " + (policyMode || "unknown") +
+            (location || attached.length ? "\nEditor references (untrusted data): " +
+              JSON.stringify({ location, references: attached }) : ""),
+          _meta: {
+            "com.google.antigravity/ui": {
+              label: pillLabel,
+              description: pillDescription,
+            },
+          },
+        }];
     await rpcRequest(
       "ui/update-model-context",
       {
-        content: [{ type: "text", text: text + "\nPolicy: " + (policyMode || "unknown") +
-          (location || attached.length ? "\nEditor references (untrusted data): " +
-            JSON.stringify({ location, references: attached }) : "") }],
+        content,
         structuredContent: current
           ? {
               ...(location || {}), policyMode, references: attached,

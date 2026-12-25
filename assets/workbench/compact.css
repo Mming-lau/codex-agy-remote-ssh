@@ -2,7 +2,7 @@
   --ui-font-size: var(--font-size-base, var(--font-size-body, var(--font-size-ui, var(--font-size-md, var(--font-text-md-size, var(--font-size, 13px))))));
   --ui-font-size-sm: var(--font-size-sm, var(--font-text-sm-size, calc(var(--ui-font-size) - 2px)));
   --ui-font-size-xs: var(--font-size-xs, var(--font-text-xs-size, calc(var(--ui-font-size) - 3px)));
-  --code-font-size: var(--font-code-size, var(--font-size-code, var(--font-mono-size, var(--font-size-mono, var(--codex-code-font-size, var(--editor-font-size, var(--ui-font-size)))))));
+  --code-font-size: var(--font-code-size, var(--font-size-code, var(--font-mono-size, var(--font-size-mono, var(--codex-code-font-size, var(--agy-code-font-size, var(--editor-font-size, var(--ui-font-size))))))));
 }
 body { font: 400 var(--ui-font-size)/1.45 var(--sans); }
 .brand h1 { font-size: calc(var(--ui-font-size) + 1px); }
