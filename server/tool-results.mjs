@@ -123,6 +123,70 @@ function commandText(input) {
   return "$ " + (command.length > 180 ? command.slice(0, 179) + "…" : command);
 }
 
+export const MAX_ANTIGRAVITY_TEXT_BYTES = 2 * 1024 * 1024;
+const COMPACT_TEXT_FIELD_LIMIT = 4096;
+const COMPACT_ARRAY_ITEM_LIMIT = 20;
+
+function compactOversizedValue(value, depth = 0) {
+  if (typeof value === "string") {
+    const bytes = Buffer.byteLength(value, "utf8");
+    if (bytes <= COMPACT_TEXT_FIELD_LIMIT) return value;
+    return { omitted: true, bytes, chars: value.length };
+  }
+  if (Array.isArray(value)) {
+    if (depth >= 2) return { omitted: true, count: value.length };
+    const head = value.slice(0, COMPACT_ARRAY_ITEM_LIMIT).map(item => compactOversizedValue(item, depth + 1));
+    return value.length > COMPACT_ARRAY_ITEM_LIMIT
+      ? { items: head, totalCount: value.length, omittedCount: value.length - COMPACT_ARRAY_ITEM_LIMIT }
+      : head;
+  }
+  if (value && typeof value === "object") {
+    if (depth >= 4) return { omitted: true };
+    const out = {};
+    for (const [key, item] of Object.entries(value)) {
+      out[key] = compactOversizedValue(item, depth + 1);
+    }
+    return out;
+  }
+  return value;
+}
+
+// Antigravity delivers only `content` text blocks to the model while sending
+// `structuredContent` to MCP App iframes. Serialize projected model-visible
+// results into `content` within a hard byte budget without mutating `structuredContent`.
+export function antigravityToolResultText(name, input, result, maxBytes = MAX_ANTIGRAVITY_TEXT_BYTES) {
+  if (result === null || result === undefined) return toolResultText(name, input, result);
+  const serialized = JSON.stringify(result);
+  if (serialized === undefined) return toolResultText(name, input, result);
+  const actualBytes = Buffer.byteLength(serialized, "utf8");
+  if (actualBytes <= maxBytes) return serialized;
+  const hint = `Serialized tool output (${actualBytes} bytes) exceeded the Antigravity text content limit (${maxBytes} bytes). Use pagination, line ranges (startLine/endLine), byte windows (offset/length/tailLines), or smaller output limits.`;
+  const compacted = typeof result === "object" && !Array.isArray(result)
+    ? {
+        ...compactOversizedValue(result),
+        textContentTruncated: true,
+        textContentBytes: actualBytes,
+        textContentMaxBytes: maxBytes,
+        notice: [result.notice, hint].filter(Boolean).join(" "),
+      }
+    : {
+        summary: toolResultText(name, input, result),
+        textContentTruncated: true,
+        textContentBytes: actualBytes,
+        textContentMaxBytes: maxBytes,
+        notice: hint,
+      };
+  const compactJson = JSON.stringify(compacted);
+  if (Buffer.byteLength(compactJson, "utf8") <= maxBytes) return compactJson;
+  return JSON.stringify({
+    summary: toolResultText(name, input, result),
+    textContentTruncated: true,
+    textContentBytes: actualBytes,
+    textContentMaxBytes: maxBytes,
+    notice: hint,
+  });
+}
+
 export function toolResultText(name, input, result) {
   if (!result) return name.slice(7);
   const job = result.job || result;

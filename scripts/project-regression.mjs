@@ -195,6 +195,10 @@ try {
   assert.equal(agyTools.list().length, 49);
   assert.equal(agyTools.list().filter(isModelVisibleTool).length, 25);
   assert.deepEqual(agyTools.list().find(tool => tool.name === "remote_list_workspaces")?._meta?.ui?.visibility, ["app"]);
+  agyManager.readFile = async (id, file) => ({ workspaceId: id, path: file, content: "bound-content", revision: "rev-bound" });
+  const agyBoundRead = await agyTools.call("remote_read_file", { path: "top.sv" });
+  assert.deepEqual(JSON.parse(agyBoundRead.content[0].text), agyBoundRead.structuredContent);
+  assert.equal(JSON.parse(agyBoundRead.content[0].text).content, "bound-content");
 } finally {
   for (const tools of instances) {
     await tools.close();

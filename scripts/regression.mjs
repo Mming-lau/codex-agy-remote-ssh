@@ -218,6 +218,72 @@ try {
   assert.equal((await prefs(other.id, { view: { restore: "off" } })).isError, false);
   assert.equal((await prefs(other.id, { readView: true })).structuredContent.view.session, undefined);
   assert(!JSON.stringify(await backend.store.listWorkspaces()).includes("make lint"));
+
+  // Verify Antigravity model-visible tools serialize structured results into text content
+  // while keeping app-only tools compact and Codex unchanged.
+  const { MAX_ANTIGRAVITY_TEXT_BYTES, antigravityToolResultText } = await import("../server/tool-results.mjs");
+  const { RemoteError } = await import("../server/errors.mjs");
+  const codexBackend = Object.create(WorkbenchTools.prototype);
+  codexBackend.store = store;
+  codexBackend.host = "codex";
+  codexBackend.manager = {
+    listDirectory: async () => ({ ...target, path: ".", order: "sorted", entries: [{ name: "README.md", path: "README.md", type: "file", size: 42, isDirectory: false }], hasMore: false }),
+    readFile: async () => ({ ...target, path: "README.md", content: "hello rv32\n", revision: "rev-abc", size: 11, encoding: "utf8" }),
+    exec: async () => ({ ...target, remoteCwd: "/two", ok: true, exitCode: 0, durationMs: 5, stdout: "line1\n", stderr: "" }),
+    statPath: async () => { throw new RemoteError("NOT_FOUND", "missing", { remotePath: "nope.txt" }); },
+  };
+  const agyBackend = Object.create(WorkbenchTools.prototype);
+  agyBackend.store = store;
+  agyBackend.host = "antigravity";
+  agyBackend.manager = codexBackend.manager;
+  agyBackend.git = backend.git;
+
+  const codexDir = await codexBackend.call("remote_list_directory", target);
+  assert.equal(codexDir.content[0].text, "list_directory · . · 1 items");
+  const agyDir = await agyBackend.call("remote_list_directory", target);
+  assert.deepEqual(JSON.parse(agyDir.content[0].text), agyDir.structuredContent);
+  assert.equal(JSON.parse(agyDir.content[0].text).entries[0].name, "README.md");
+
+  const agyRead = await agyBackend.call("remote_read_file", { ...target, path: "README.md" });
+  assert.deepEqual(JSON.parse(agyRead.content[0].text), agyRead.structuredContent);
+  assert.equal(JSON.parse(agyRead.content[0].text).content, "hello rv32\n");
+
+  const agyExec = await agyBackend.call("remote_exec", { ...target, command: "ls" });
+  assert.deepEqual(JSON.parse(agyExec.content[0].text), agyExec.structuredContent);
+  assert.equal(JSON.parse(agyExec.content[0].text).stdout, "line1\n");
+
+  const agyGit = await agyBackend.call("remote_git_status", { ...target, summaryOnly: true });
+  assert.deepEqual(JSON.parse(agyGit.content[0].text), agyGit.structuredContent);
+
+  const agyInternal = await agyBackend.call("remote_workspace_admin", { workspaceId: other.id, action: "preferences", readView: true });
+  assert.equal(agyInternal.isError, false);
+  assert.doesNotMatch(agyInternal.content[0].text, /^\{/u);
+  assert.deepEqual(agyInternal.structuredContent.view.favorites, [{ path: "src", directory: true }]);
+
+  const codexErr = await codexBackend.call("remote_stat", { ...target, path: "nope.txt" });
+  assert.equal(codexErr.isError, true);
+  assert.equal(codexErr.content[0].text, "NOT_FOUND: missing");
+  const agyErr = await agyBackend.call("remote_stat", { ...target, path: "nope.txt" });
+  assert.equal(agyErr.isError, true);
+  assert.match(agyErr.content[0].text, /NOT_FOUND: missing/u);
+  assert.match(agyErr.content[0].text, /"remotePath":"nope\.txt"/u);
+
+  const hugeBase64 = "A".repeat(MAX_ANTIGRAVITY_TEXT_BYTES + 16384);
+  agyBackend.manager = {
+    ...codexBackend.manager,
+    readFile: async () => ({ ...target, path: "large.png", content: hugeBase64, revision: "rev-img", size: 2000000, encoding: "base64" }),
+  };
+  const agyHuge = await agyBackend.call("remote_read_file", { ...target, path: "large.png", encoding: "base64" });
+  assert.equal(agyHuge.structuredContent.content.length, hugeBase64.length);
+  assert.ok(Buffer.byteLength(agyHuge.content[0].text, "utf8") <= MAX_ANTIGRAVITY_TEXT_BYTES);
+  const agyHugeParsed = JSON.parse(agyHuge.content[0].text);
+  assert.equal(agyHugeParsed.textContentTruncated, true);
+  assert.equal(agyHugeParsed.path, "large.png");
+  assert.equal(agyHugeParsed.revision, "rev-img");
+  assert.equal(agyHugeParsed.content.omitted, true);
+  assert.equal(agyHugeParsed.content.chars, hugeBase64.length);
+  const tinyCap = JSON.parse(antigravityToolResultText("remote_list_directory", target, { path: ".", entries: Array.from({ length: 30 }, (_, i) => ({ name: "f" + i })) }, 200));
+  assert.equal(tinyCap.textContentTruncated, true);
 } finally {
   fs.rmSync(dataDir, { recursive: true, force: true });
 }

@@ -66,7 +66,7 @@ export function asRemoteError(error) {
   });
 }
 
-export function errorResult(error) {
+export function errorResult(error, { includeDetails = false } = {}) {
   const remoteError = asRemoteError(error);
   const payload = {
     error: {
@@ -75,9 +75,16 @@ export function errorResult(error) {
     },
   };
   if (remoteError.details !== undefined) payload.error.details = remoteError.details;
+  let text = `${remoteError.code}: ${remoteError.message}`;
+  if (includeDetails && remoteError.details !== undefined) {
+    const detailsJson = JSON.stringify(remoteError.details);
+    if (detailsJson !== undefined && Buffer.byteLength(detailsJson, "utf8") <= 65536) {
+      text = `${text}\n${detailsJson}`;
+    }
+  }
   return {
     isError: true,
-    content: [{ type: "text", text: `${remoteError.code}: ${remoteError.message}` }],
+    content: [{ type: "text", text }],
     structuredContent: payload,
   };
 }

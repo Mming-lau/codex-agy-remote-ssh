@@ -15,10 +15,11 @@ import { RemoteEnvironmentService } from "./environment-info.mjs";
 import { validateToolInput } from "./input-validation.mjs";
 import { antigravityTools, bindInput, codexTools } from "./project.mjs";
 import { ToolRequestContext } from "./request-context.mjs";
-import { projectResult, toolResultText } from "./tool-results.mjs";
+import { antigravityToolResultText, projectResult, toolResultText } from "./tool-results.mjs";
 import { findToolHandler } from "./tool-handlers/index.mjs";
 import {
   ACTION_TOOLS,
+  MODEL_VISIBLE_TOOL_NAMES,
   toolRegistration,
   resolveToolInvocation,
 } from "./tool-surface.mjs";
@@ -28,6 +29,7 @@ export * from "./tool-schemas.mjs";
 
 const sourceDefinitions = new Map(TOOL_DEFINITIONS.map(item => [item.name, item]));
 const mcpDefinitions = new Map(MCP_TOOL_DEFINITIONS.map(item => [item.name, item]));
+const modelVisibleTools = new Set(MODEL_VISIBLE_TOOL_NAMES);
 for (const name of sourceDefinitions.keys()) {
   if (!toolRegistration(name) || !findToolHandler(name)) throw new Error("Unregistered tool: " + name);
 }
@@ -163,13 +165,17 @@ export class WorkbenchTools {
       // Direct calls are validated once in _dispatch.
       if (definition && ACTION_TOOLS[name]) validateToolInput(definition.inputSchema, input);
       const result = projectResult(name, input, await this._dispatch(name, input, context));
+      const isAntigravity = this.host === "antigravity";
+      const text = isAntigravity && modelVisibleTools.has(name)
+        ? antigravityToolResultText(name, input, result)
+        : toolResultText(name, input, result);
       return {
         isError: false,
-        content: [{ type: "text", text: toolResultText(name, input, result) }],
+        content: [{ type: "text", text }],
         structuredContent: result,
       };
     } catch (error) {
-      return errorResult(error);
+      return errorResult(error, { includeDetails: this.host === "antigravity" });
     }
   }
 
